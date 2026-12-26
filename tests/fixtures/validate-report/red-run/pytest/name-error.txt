@@ -1,0 +1,13 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+__________________________________ test_name ___________________________________
+
+    def test_name():
+>       assert undefined_thing() == 1
+               ^^^^^^^^^^^^^^^
+E       NameError: name 'undefined_thing' is not defined
+
+t_name.py:2: NameError
+=========================== short test summary info ============================
+FAILED t_name.py::test_name - NameError: name 'undefined_thing' is not defined
+1 failed in 0.02s

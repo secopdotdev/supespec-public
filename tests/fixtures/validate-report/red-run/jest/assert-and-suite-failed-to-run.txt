@@ -1,0 +1,24 @@
+ FAIL  ./sum.test.js
+  ✕ adds 1 + 2 to equal 3 (4 ms)
+
+  ● adds 1 + 2 to equal 3
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 3
+    Received: 0
+
+      at Object.toBe (sum.test.js:4:21)
+
+ FAIL  ./other.test.js
+  ● Test suite failed to run
+
+    SyntaxError: Unexpected token, expected "," (3:12)
+
+      at Object.<anonymous> (other.test.js:3:12)
+
+Test Suites: 2 failed, 2 total
+Tests:       1 failed, 1 total
+Snapshots:   0 total
+Time:        0.7 s
+Ran all test suites.

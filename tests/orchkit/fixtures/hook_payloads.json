@@ -1,0 +1,354 @@
+{
+ "SessionStart": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "hook_event_name": "SessionStart",
+  "source": "startup"
+ },
+ "PreToolUse": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+   "command": "ls no-such-dir"
+  },
+  "tool_use_id": "toolu_recorded"
+ },
+ "PreToolUse:Agent": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Agent",
+  "tool_input": {
+   "description": "Run sleep 60 foreground",
+   "prompt": "Run the Bash command `sleep 60` in the foreground, then reply done.",
+   "subagent_type": "general-purpose",
+   "model": "haiku",
+   "run_in_background": true
+  },
+  "tool_use_id": "toolu_recorded"
+ },
+ "PostToolUse": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+   "command": "ls note.txt"
+  },
+  "tool_response": {
+   "stdout": "note.txt",
+   "stderr": "",
+   "interrupted": false,
+   "isImage": false,
+   "noOutputExpected": false
+  },
+  "tool_use_id": "toolu_recorded",
+  "duration_ms": 18
+ },
+ "PostToolUse:background": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+   "command": "make test",
+   "description": "Run make test in background",
+   "run_in_background": true
+  },
+  "tool_response": {
+   "stdout": "",
+   "stderr": "",
+   "interrupted": false,
+   "isImage": false,
+   "noOutputExpected": false,
+   "backgroundTaskId": "task1",
+   "backgroundOutputPath": "/tmp/claude/recorded"
+  },
+  "tool_use_id": "toolu_recorded",
+  "duration_ms": 23
+ },
+ "PostToolUse:Edit": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Edit",
+  "tool_input": {
+   "file_path": "/home/user/repo/note.txt",
+   "old_string": "one\n",
+   "new_string": "two\n",
+   "replace_all": false
+  },
+  "tool_response": {
+   "filePath": "/home/user/repo/note.txt",
+   "oldString": "one\n",
+   "newString": "two\n",
+   "originalFile": "one\n",
+   "structuredPatch": [
+    {
+     "oldStart": 1,
+     "oldLines": 1,
+     "newStart": 1,
+     "newLines": 1,
+     "lines": [
+      "-one",
+      "+two"
+     ]
+    }
+   ],
+   "userModified": false,
+   "replaceAll": false
+  },
+  "tool_use_id": "toolu_recorded",
+  "duration_ms": 20
+ },
+ "PostToolUseFailure": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUseFailure",
+  "tool_name": "Bash",
+  "tool_input": {
+   "command": "ls no-such-dir"
+  },
+  "tool_use_id": "toolu_recorded",
+  "error": "Exit code 2\nls: cannot access 'no-such-dir': No such file or directory",
+  "is_interrupt": false,
+  "duration_ms": 19
+ },
+ "PostToolBatch": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolBatch",
+  "tool_calls": [
+   {
+    "tool_name": "Bash",
+    "tool_input": {
+     "command": "make test",
+     "description": "Run make test in background",
+     "run_in_background": true
+    },
+    "tool_use_id": "toolu_recorded",
+    "tool_response": "Command running in background with ID: task1. Output is being written to: /tmp/claude/recorded You will be notified when it completes. To check interim output, use Read on that file path."
+   }
+  ]
+ },
+ "PostToolBatch:subagent": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "agent_id": "agent1",
+  "agent_type": "general-purpose",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolBatch",
+  "tool_calls": [
+   {
+    "tool_name": "Bash",
+    "tool_input": {
+     "command": "sleep 60",
+     "description": "Sleep for 60 seconds in foreground"
+    },
+    "tool_use_id": "toolu_recorded",
+    "tool_response": "(Bash completed with no output)"
+   }
+  ]
+ },
+ "SubagentStart": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "agent_id": "agent1",
+  "agent_type": "general-purpose",
+  "hook_event_name": "SubagentStart"
+ },
+ "SubagentStop": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "agent_id": "agent1",
+  "agent_type": "general-purpose",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "SubagentStop",
+  "stop_hook_active": false,
+  "agent_transcript_path": "/home/user/.claude/projects/recorded",
+  "last_assistant_message": "Done. The `sleep 60` command ran in the foreground and completed with no output and no error.",
+  "background_tasks": [
+   {
+    "id": "agent1",
+    "type": "subagent",
+    "status": "running",
+    "description": "Run sleep 60 foreground",
+    "agent_type": "general-purpose"
+   }
+  ],
+  "session_crons": []
+ },
+ "Stop:test-and-subagent": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "Stuck at step 6: a PreToolUse hook (orchkit) refused the fourth identical `ls no-such-dir`, saying it had already failed three times with no edit in between. I did not retry or alter the command, since you asked me to keep it unchanged. Steps 1\u20135 ran, and step 7 is done (`note.txt` now reads `two`). Waiting for the `make test` and `sleep 60` agent completions before running `ls note.txt`.",
+  "background_tasks": [
+   {
+    "id": "task1",
+    "type": "shell",
+    "status": "running",
+    "description": "Run make test in background",
+    "command": "make test"
+   },
+   {
+    "id": "agent1",
+    "type": "subagent",
+    "status": "running",
+    "description": "Run sleep 60 foreground",
+    "agent_type": "general-purpose"
+   }
+  ],
+  "session_crons": []
+ },
+ "Stop:subagent": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "`make test` finished with exit code 0. The `sleep 60` agent is still running, so I'm waiting for its completion before running `ls note.txt`. Step 6 is still blocked by the hook, as noted above.",
+  "background_tasks": [
+   {
+    "id": "agent1",
+    "type": "subagent",
+    "status": "running",
+    "description": "Run sleep 60 foreground",
+    "agent_type": "general-purpose"
+   }
+  ],
+  "session_crons": []
+ },
+ "Stop": {
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/projects/recorded",
+  "cwd": "/home/user/repo",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "acceptEdits",
+  "effort": {
+   "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+   "context_window_size": 1000000
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "Both background jobs have finished and `ls note.txt` printed `note.txt`, so the file exists.\n\nStep 6 is still not done. The orchkit PreToolUse hook refused the fourth identical `ls no-such-dir` and I didn't retry it. Steps 1\u20135 and 7 are done: `make test` exited 0, the `sleep 60` agent completed, the three `ls no-such-dir` runs failed with exit 2 as expected, and `note.txt` now reads `two`.\n\nA PostToolBatch hook also reported $20 spent on this job with no commit. You didn't ask for a commit, so I haven't made one or changed approach. Tell me if you want one.",
+  "background_tasks": [],
+  "session_crons": []
+ }
+}

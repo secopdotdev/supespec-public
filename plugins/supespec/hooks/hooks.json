@@ -1,0 +1,114 @@
+{
+  "description": "Opt-in orchkit hooks. The Bash wait-guard and SessionStart resume line are active only when $CLAUDE_PROJECT_DIR/.supespec/orchkit.toml exists; the watcher hook only when the watcher has registered a job, and only for that job's sessions.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR/.supespec/orchkit.toml\" ] || exit 0; exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/orchkit/templates/hooks/orchkit-bash-wait-guard.py\""
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Agent|Task|Workflow|AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -d \"${XDG_STATE_HOME:-$HOME/.local/state}/orchkit/jobs\" ] || exit 0; exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/orchkit/templates/hooks/orchkit-watch.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -d \"${XDG_STATE_HOME:-$HOME/.local/state}/orchkit/jobs\" ] || exit 0; exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/orchkit/templates/hooks/orchkit-watch.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -d \"${XDG_STATE_HOME:-$HOME/.local/state}/orchkit/jobs\" ] || exit 0; exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/orchkit/templates/hooks/orchkit-watch.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -d \"${XDG_STATE_HOME:-$HOME/.local/state}/orchkit/jobs\" ] || exit 0; exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/orchkit/templates/hooks/orchkit-watch.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -d \"${XDG_STATE_HOME:-$HOME/.local/state}/orchkit/jobs\" ] || exit 0; exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/orchkit/templates/hooks/orchkit-watch.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -d \"${XDG_STATE_HOME:-$HOME/.local/state}/orchkit/jobs\" ] || exit 0; exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/orchkit/templates/hooks/orchkit-watch.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -d \"${XDG_STATE_HOME:-$HOME/.local/state}/orchkit/jobs\" ] || exit 0; exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/orchkit/templates/hooks/orchkit-watch.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "resume|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR/.supespec/orchkit.toml\" ] || exit 0; exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/orchkit/templates/hooks/orchkit-resume-line.py\""
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -d \"${XDG_STATE_HOME:-$HOME/.local/state}/orchkit/jobs\" ] || exit 0; exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/orchkit/templates/hooks/orchkit-watch.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# supespec-tick TASKS_MD T### [T###...]: tick those tasks in a tasks.md, using POSIX tools only (no GNU sed).
+# Exit 0: each id is on exactly one task line and that box is ticked. Exit 1: an id is not; the file is unchanged.
+# Exit 2: wrong arguments or the file cannot be rewritten.
+set -u
+usage() { echo "usage: supespec-tick TASKS_MD T### [T###...]" >&2; exit 2; }
+
+[ "$#" -ge 2 ] || usage
+file=$1
+shift
+for id in "$@"; do
+  case "${id#T}" in "$id" | "" | *[!0-9]*) usage ;; esac
+done
+[ -f "$file" ] && [ -w "$file" ] || { echo "supespec-tick: cannot write $file" >&2; exit 2; }
+
+tmp=$(mktemp) || exit 2
+trap 'rm -f "$tmp"' EXIT
+LC_ALL=C awk -v ids="$*" '
+  BEGIN { n = split(ids, want, " "); for (i = 1; i <= n; i++) lines[want[i]] = 0 }
+  match($0, /^- \[[ Xx]\] T[0-9]+/) {
+    id = substr($0, 7, RLENGTH - 6)
+    if (id in lines) { lines[id]++; if (substr($0, 4, 1) == " ") $0 = "- [X]" substr($0, 6) }
+  }
+  { print }
+  END {
+    bad = 0
+    for (i = 1; i <= n; i++) if (lines[want[i]] != 1) {
+      printf "supespec-tick: %s is on %d task lines, want 1\n", want[i], lines[want[i]] > "/dev/stderr"
+      bad = 1
+    }
+    exit bad
+  }' < "$file" > "$tmp" || exit 1
+# cat, not mv: the file keeps its mode and a symlink keeps its target.
+cat "$tmp" > "$file" || exit 2

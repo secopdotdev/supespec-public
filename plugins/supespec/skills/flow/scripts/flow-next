@@ -1,0 +1,3390 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# flow-next: Determine the next step or question in a Spec Kit + Superpowers flow
+# Usage: flow-next <feature-dir> <flow-record-file> [--measure-rerun | --plan-check [<plan-file>] | --reconcile-check
+#                                                   | --auto-decision <stop-id> <row> <choice> <reason>]
+#        flow-next --opening [--active <record-file>]... [--flow <name>]... [--intent new] [--new [--opus-answered]] | --opening --init <flow> | --opening --progress
+#                                                        (the opening question rounds; no record needed)
+
+feature_dir="${1:-}"
+flow_record_file="${2:-}"
+mode="normal"  # normal | measure-rerun | plan-check | reconcile-check | auto-decision
+plan_check_file=""
+ad_stop=""; ad_row=""; ad_choice=""; ad_reason=""
+
+# Gate task-line pattern: the plugin's own. The gate always uses this pattern and reads no external config
+# (the Spec Kit adapter extension and its config/defaults.json were removed; the flow-next suite pins this literal).
+flow_next_default_task_id_pattern='- \[[ Xx]\] T[0-9]{3,}'
+
+# Shared task-heading grammar (flow-next-C7), defined here so the early modes (--approval-check) and --plan-check, the gate and
+# the reconcile check all match task headings with this one pattern. Level: any run of '#'. Separator: a literal space byte and a
+# literal tab byte, so the bracket matches exactly what the vendor slicer's [ \t] matches (FR-064). Not [[:blank:]]: under a UTF-8
+# locale gawk's [[:blank:]] also matches Unicode spaces (U+3000, U+2003). grep -E reads this directly; awk reads it as a dynamic regex.
+flow_next_task_heading_re='^#+[ '$'\t'']+Task[ '$'\t'']+[0-9]+'
+
+# Repo-relative display of a path (contracts/flow-next-cli.md: no absolute path is printed). Strips the repo root
+# (repo_root is set later in the gate section, so it is read at call time) and then the working directory; a
+# result that is still absolute collapses to its basename. Pure string work: no filesystem access.
+display_rel() {
+  local p="$1"
+  if [ -n "${repo_root:-}" ]; then
+    p="${p#"$repo_root"/}"
+  fi
+  p="${p#"$PWD"/}"
+  case "$p" in
+    /*) p="${p##*/}" ;;
+  esac
+  printf '%s' "$p"
+}
+
+# A flow record is committed, so its `worktree_path` is relative to the main checkout and names no home folder. An
+# absolute value (an older record) or an empty one is kept as it is. $1 a directory in the repository, $2 the value.
+flow_worktree_path() {
+  local main=""
+  case "$2" in ""|/*) printf '%s' "$2"; return 0 ;; esac
+  main=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || main=""
+  case "$main" in */.git) printf '%s/%s' "${main%/.git}" "$2" ;; *) printf '%s' "$2" ;; esac
+}
+
+# ============================================================
+# Orchkit config lookup, shared by the open-tasks budget note (0.7.0 Task 4) and the opening round (Task 6).
+# `ad_config_walk <state-fn> <start-dir>...`: the file ORCHKIT_CONFIG names, else .supespec/orchkit.toml or the legacy
+# .orchkit.toml (first found wins in a directory, as orchkit reads them) walking up from each start directory. The
+# state function prints the state of one file; `none` from it means "found, nothing relevant: try the next start".
+# Nothing found prints `none`. The walk stops at a directory named in GIT_CEILING_DIRECTORIES (colon-separated absolute
+# paths, as git reads it): it never steps up into that directory (a start directory that is itself a ceiling is read, then the
+# walk ends), so nothing above the ceiling is read. A relative, empty or missing entry is ignored, as git does.
+# ============================================================
+ad_config_walk() {
+  local fn="$1" start dir name st ceil c ceilings=""; shift
+  if [ -n "${ORCHKIT_CONFIG:-}" ]; then "$fn" "$ORCHKIT_CONFIG"; return; fi
+  local ceil_env="${GIT_CEILING_DIRECTORIES:-}"  # unset under set -u reads as empty: no ceilings
+  while IFS= read -r ceil; do
+    case "$ceil" in /*) c=$(cd "$ceil" 2>/dev/null && pwd -P) && ceilings="$ceilings$c"$'\n' ;; esac
+  done <<< "${ceil_env//:/$'\n'}"
+  for start in "$@"; do
+    dir=$(cd "$start" 2>/dev/null && pwd -P) || continue
+    while :; do
+      for name in .supespec/orchkit.toml .orchkit.toml; do
+        if [ -e "$dir/$name" ] || [ -L "$dir/$name" ]; then
+          st=$("$fn" "$dir/$name")
+          [ "$st" = none ] || { printf '%s' "$st"; return; }
+          break 2
+        fi
+      done
+      [ "$dir" = / ] && break
+      # A ceiling that is the start directory itself is read, then the walk ends; a ceiling above it is never entered.
+      case $'\n'"$ceilings" in *$'\n'"$dir"$'\n'*) break ;; esac
+      dir=$(dirname "$dir")
+      case $'\n'"$ceilings" in *$'\n'"$dir"$'\n'*) break ;; esac
+    done
+  done
+  printf 'none'
+}
+
+# 0.7.0 Task 6: `[approvals] opus_root_cause` is set only by ONE bare `opus_root_cause = <digits>` line (0 or more; a
+# trailing comment and CRLF are fine) under a bare `[approvals]` header. This is a line reader, not a TOML parser (orchkit's
+# own loader stays the validator of the whole file): a quoted value, "ask", none, a hex or underscore integer, an inline
+# table, a dotted key, a quoted table name, a repeated key, a commented-out key or an unreadable file is NOT an allowance
+# and asks. Prints `set <file>`, `ask <file>` or `unreadable <file>` (fail closed: the question is asked and says why).
+ad_opus_file_state() {
+  if [ ! -f "$1" ] || [ ! -r "$1" ]; then printf 'unreadable %s' "$1"; return; fi
+  if awk '
+    /^[ \t]*\[/ { sec = $0; sub(/#.*/, "", sec); gsub(/[ \t\r]/, "", sec); next }
+    /^[ \t]*#/ { next }
+    sec == "[approvals]" && /^[ \t]*opus_root_cause[ \t]*=/ { n++; if ($0 ~ /^[ \t]*opus_root_cause[ \t]*=[ \t]*[0-9]+[ \t\r]*(#.*)?$/) ok = 1 }
+    END { exit !(n == 1 && ok) }' "$1"; then printf 'set %s' "$1"; else printf 'ask %s' "$1"; fi
+}
+
+# 0.7.0 Task 6, Task 7 (M3): a record carries a recorded allowance when its single `isolate` row has at least one
+# `opus-allowance:` token and EVERY one is a digit string (`0` is an allowance, no Opus). A second token can be written when
+# several active records were resumed and each was asked in turn, so a repeat is tolerated and the LAST (newest) one stands;
+# `none`, a malformed token anywhere, or the token on another row is not an allowance. Prints the digits; status 0 = recorded.
+ad_record_allowance() {
+  awk -F'|' '
+    /^\|/ {
+      st = $2; gsub(/^[ \t]+|[ \t]+$/, "", st)
+      if (st == "isolate") {
+        rows++; note = $4; gsub(/^[ \t]+|[ \t]+$/, "", note)
+        m = split(note, t, /; /)
+        for (i = 1; i <= m; i++) if (t[i] ~ /^opus-allowance:/) {
+          c++
+          if (t[i] ~ /^opus-allowance: [0-9]+$/) { last = t[i]; sub(/^opus-allowance: /, "", last) } else bad = 1
+        }
+      }
+    }
+    END { if (rows == 1 && c >= 1 && !bad) { print last; exit 0 } exit 1 }' "$1"
+}
+ad_record_has_allowance() { ad_record_allowance "$1" >/dev/null; }
+
+# 0.11.0 Task 6 (plan re-check after edits): the `plan-checked: <sha>` token the controller writes in the Note of the record's single
+# `isolate` row when the plan check passes (sha = the commit the plan was checked at; the LAST one stands, as with opus-allowance).
+# Prints the sha, or `bad` when any such token is not 7 to 40 hex digits or the token sits on a record with no single isolate row;
+# status 0 = a token exists (valid or bad), 1 = no token.
+ad_record_plan_checked() {
+  awk -F'|' '
+    /^\|/ {
+      st = $2; gsub(/^[ \t]+|[ \t]+$/, "", st)
+      if (st == "isolate") {
+        rows++; note = $4; gsub(/^[ \t]+|[ \t]+$/, "", note)
+        m = split(note, t, /; /)
+        for (i = 1; i <= m; i++) if (t[i] ~ /^plan-checked:/) {
+          c++
+          # 7 to 40 hex digits, checked by length: mawk (the default awk on Debian and Ubuntu) ignores {7,40} intervals.
+          v = t[i]
+          if (sub(/^plan-checked: /, "", v) && v ~ /^[0-9a-f]+$/ && length(v) >= 7 && length(v) <= 40) last = v; else bad = 1
+        }
+      }
+    }
+    END { if (c >= 1) { if (rows != 1 || bad) print "bad"; else print last; exit 0 } exit 1 }' "$1"
+}
+
+# Progress snapshot: `[progress] page = "<path>"` as the opening reads it (a line reader like the two above, not a TOML parser).
+# Prints `set <path>` for ONE double-quoted value under a bare `[progress]` header, else `none` (the default page).
+pg_page_file_state() {
+  if [ ! -f "$1" ] || [ ! -r "$1" ]; then printf 'none'; return; fi
+  awk '
+    /^[ \t]*\[/ { sec = $0; sub(/#.*/, "", sec); gsub(/[ \t\r]/, "", sec); next }
+    /^[ \t]*#/ { next }
+    sec == "[progress]" && /^[ \t]*page[ \t]*=/ {
+      v = $0; sub(/^[^=]*=[ \t]*/, "", v)
+      if (v ~ /^"[^"]*"[ \t\r]*(#.*)?$/) { sub(/^"/, "", v); sub(/".*$/, "", v); val = v; n++ } else bad = 1
+    }
+    END { if (n == 1 && !bad) printf "set %s", val; else printf "none" }' "$1"
+}
+
+# 0.11.0 Task 6 (config offer): any orchkit config file at all counts as "a config exists" for the offer's walk.
+oc_found_state() { printf 'found'; }
+
+# 0.7.0 Task 7: the integer a config sets (only meaningful after ad_opus_file_state printed `set <file>` for it).
+ad_opus_file_value() {
+  awk '
+    /^[ \t]*\[/ { sec = $0; sub(/#.*/, "", sec); gsub(/[ \t\r]/, "", sec); next }
+    /^[ \t]*#/ { next }
+    sec == "[approvals]" && /^[ \t]*opus_root_cause[ \t]*=/ { v = $0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[^0-9].*$/, "", v); print v + 0; exit }' "$1"
+}
+
+# 0.7.0 Task 7: `[approvals] budget_usd` as the approval check reads it: ONE bare `budget_usd = <number>` line (digits, an optional
+# fraction, a trailing comment and CRLF fine) under a bare `[approvals]` header. Prints `set <number>`, `bad <file>` (a quoted
+# value, a repeated key or anything else on the key's line), `unreadable <file>`, or `none` (no such key here: the walk goes on).
+pa_budget_file_state() {
+  if [ ! -f "$1" ] || [ ! -r "$1" ]; then printf 'unreadable %s' "$1"; return; fi
+  awk -v f="$1" '
+    /^[ \t]*\[/ { sec = $0; sub(/#.*/, "", sec); gsub(/[ \t\r]/, "", sec); next }
+    /^[ \t]*#/ { next }
+    sec == "[approvals]" && /^[ \t]*budget_usd[ \t]*=/ {
+      n++; v = $0
+      if (v ~ /^[ \t]*budget_usd[ \t]*=[ \t]*[0-9]+(\.[0-9]+)?[ \t\r]*(#.*)?$/) { sub(/^[^=]*=[ \t]*/, "", v); sub(/[^0-9.].*$/, "", v); val = v } else bad = 1
+    }
+    END { if (n == 0) printf "none"; else if (n == 1 && !bad) printf "set %s", val; else printf "bad %s", f }' "$1"
+}
+
+# 0.9.0: the Opus allowance question, asked at the planning-end round (it was the opening's). `$1` is the config state
+# (`set <file>`, `ask <file>`, `unreadable <file>` or `none`, as ad_config_walk prints it).
+ad_opus_question() {
+  local why
+  case "$1" in
+    unreadable\ *) why="the orchkit config could not be read ($(basename "${1#unreadable }")), so no allowance can be assumed" ;;
+    ask\ *) why="the orchkit config ($(basename "${1#ask }")) sets no integer [approvals] opus_root_cause" ;;
+    *) why="no orchkit config sets [approvals] opus_root_cause" ;;
+  esac
+  printf '%s' "ASK Opus allowance: how many Opus dispatches (fix re-checks and root cause) may the flow run without asking again? | 0 (no Opus: park the task and report) | up to 1 | up to 2 | up to 4 | WHY $why; the answer is an approval of up to N such dispatches, each named when it happens, recorded once as opus-allowance: <N>"
+}
+
+# ============================================================
+# 0.7.0 Task 6: `flow-next --opening [--active <record-file>]... [--flow <name>]... [--intent new] [--new [--opus-answered]]`
+# and `flow-next --opening --init <flow>` -- the opening question rounds (reference/autonomy.md, "Opening rounds"). They run
+# BEFORE any flow record exists, so they take no feature directory or record and are dispatched ahead of the positional
+# checks below. Each call prints an `OPENING <name> | ...` header, its `ASK` lines (one per question, at most 4, priority
+# order) and `THEN` lines naming the call that follows an answer. The skill asks each call as ONE AskUserQuestion. A call
+# never asks a question its own answer voids: with an active record the first call asks only resume or new; the flow,
+# brainstorm and worktree questions come after "start a new flow" (--new), and specify init after the flow answer
+# (--init <flow>), only for a flow that needs .specify/. Folded stops: #7, #12, #13 (the worktree option's own text) and #6
+# (only when it applies). 0.9.0: the Opus allowance moved to the planning-end round (--approval-round); `--opus-answered` is
+# still accepted, as a no-op, for old callers. `--intent new` (the launch asks for a new flow) answers the resume question
+# itself unless an active record lives in this very worktree (a second active record in one worktree is ambiguous): its
+# `worktree_path` is this worktree, or it is empty (`isolation: checkout`) and the record file sits in this checkout.
+# ============================================================
+if [ "${1:-}" = "--opening" ]; then
+  op_usage() { echo "usage: --opening [--active <record-file>]... [--flow <name>]... [--intent new] [--new [--opus-answered]] | --opening --init <flow> | --opening --progress" >&2; exit 2; }
+  op_active=(); op_flows=(); op_new="false"; op_opus_answered="false"; op_init_seen="false"; op_init_flow=""; op_intent_new="false"; op_progress_seen="false"
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --active|--flow|--init)
+        [ "$#" -ge 2 ] || op_usage
+        # A value with a newline, a bare carriage return or a | would forge or split an ASK line.
+        case "$2" in ""|--*|*"|"*|*$'\n'*|*$'\r'*) op_usage ;; esac
+        case "$1" in
+          --active) op_active+=("$2") ;;
+          --flow) op_flows+=("$2") ;;
+          --init) [ "$op_init_seen" = "false" ] || op_usage; op_init_seen="true"; op_init_flow="$2" ;;
+        esac
+        shift 2 ;;
+      --intent)
+        [ "$#" -ge 2 ] && [ "$2" = "new" ] || op_usage
+        op_intent_new="true"; shift 2 ;;
+      --progress) op_progress_seen="true"; shift ;;
+      --new) op_new="true"; shift ;;
+      --opus-answered) op_opus_answered="true"; shift ;;
+      *) op_usage ;;
+    esac
+  done
+  if [ "$op_init_seen" = "true" ] && { [ "${#op_active[@]}" -gt 0 ] || [ "${#op_flows[@]}" -gt 0 ] || [ "$op_new" = "true" ] || [ "$op_opus_answered" = "true" ] || [ "$op_intent_new" = "true" ]; }; then op_usage; fi
+  if [ "$op_progress_seen" = "true" ] && { [ "$op_init_seen" = "true" ] || [ "${#op_active[@]}" -gt 0 ] || [ "${#op_flows[@]}" -gt 0 ] || [ "$op_new" = "true" ] || [ "$op_opus_answered" = "true" ] || [ "$op_intent_new" = "true" ]; }; then op_usage; fi
+  [ "$op_opus_answered" = "false" ] || [ "$op_new" = "true" ] || op_usage
+  { [ "$op_new" = "false" ] || [ "${#op_active[@]}" -eq 0 ]; } || op_usage
+  op_root=$(git rev-parse --show-toplevel 2>/dev/null) || op_root="$PWD"
+  repo_root="$op_root"
+  for op_rec in ${op_active[@]+"${op_active[@]}"}; do
+    if [ ! -f "$op_rec" ] || [ ! -r "$op_rec" ]; then
+      echo "flow record does not exist or is unreadable: $(display_rel "$op_rec")" >&2
+      exit 1
+    fi
+  done
+  op_hdr() { printf 'OPENING %s | %d question(s) | ask them in ONE AskUserQuestion call, in the order printed; never drop or reorder one\n' "$1" "$2"; }
+
+  # 0.11.0 Task 4 (resume reads STATE.md): op_state_fact <record-file> prints `<STATE.md path> done <n>/<m>, last <task> <sha>` when
+  # the record's plan has a well formed .superpowers/sdd/<plan-stem>/STATE.md (the file `orchkit state set --done` writes), and
+  # prints nothing otherwise: no sdd_plan_path, a stem that is not a plain name, no file, an unreadable or not-regular one, or a Done
+  # line of any other shape. It never fails, so resume still works from the flow record alone.
+  op_state_fact() {
+    local rec="$1" plan stem base sf line shown
+    plan=$(awk '
+      { sub(/\r$/, "") }
+      NR == 1 { if ($0 != "---") exit; next }
+      /^---[ \t]*$/ { exit }
+      /^sdd_plan_path:/ { v = $0; sub(/^sdd_plan_path:[ \t]*/, "", v); sub(/[ \t]+#.*$/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v); gsub(/^["\047]|["\047]$/, "", v); print v; exit }' "$rec" 2>/dev/null) || return 0
+    stem="${plan##*/}"; stem="${stem%.md}"
+    case "$stem" in ""|.*|*[!A-Za-z0-9._-]*) return 0 ;; esac
+    base=$(git -C "$(dirname "$rec")" rev-parse --show-toplevel 2>/dev/null) || base="$op_root"
+    sf="$base/.superpowers/sdd/$stem/STATE.md"
+    { [ -f "$sf" ] && [ -r "$sf" ]; } || return 0
+    line=$(LC_ALL=C awk 'index($0, "Done: ") == 1 { sub(/\r$/, ""); print; exit }' "$sf" 2>/dev/null | head -c 200) || return 0
+    [[ "$line" =~ ^Done:\ ([0-9]{1,6})/([0-9]{1,6})\;\ last\ ([A-Za-z0-9._\ -]{1,80})$ ]] || return 0
+    shown="$(display_rel "$sf")"
+    printf '%s done %s/%s, last %s\n' "$shown" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+  }
+
+  # The progress page question (progress snapshot Task 7): applies only with neither the page (`[progress] page`, default
+  # progress.md) nor .supespec/progress-declined.
+  op_page="progress.md"
+  op_cfg_page=$(ad_config_walk pg_page_file_state "$op_root")
+  case "$op_cfg_page" in
+    set\ *) op_cfg_page="${op_cfg_page#set }"
+      case "$op_cfg_page" in ""|/*|*..*|*\\*) ;; *) op_page="$op_cfg_page" ;; esac ;;
+  esac
+  op_progress_applies="true"
+  if [ -e "$op_root/$op_page" ] || [ -e "$op_root/.supespec/progress-declined" ]; then op_progress_applies="false"; fi
+  if [ "$op_progress_seen" = "true" ]; then
+    if [ "$op_progress_applies" != "true" ]; then
+      op_hdr "progress" 0 | sed 's/ | ask them.*$/ | nothing to ask: progress.md exists or .supespec\/progress-declined records a no/'
+    else
+      op_hdr "progress" 1
+      printf '%s\n' "ASK keep a progress page (progress.md) for this project? | yes, create progress.md (Recommended) | no, never ask again | WHY no progress.md and no recorded answer; a yes creates the page and refreshes it at each finish"
+      printf '%s\n' "THEN if yes | orchkit progress init, then commit progress.md (before a new worktree is created)"
+      printf '%s\n' "THEN if no | create .supespec/progress-declined and commit it"
+    fi
+    exit 0
+  fi
+
+  # .specify/ state for the worktree option text (#13) and the init question (#6).
+  op_init="false"; op_spec_state="absent"
+  if [ -d "$op_root/.specify" ]; then
+    if git -C "$op_root" check-ignore -q -- .specify 2>/dev/null; then
+      # Task 7 (M4): an ignored .specify/ is never committed, so a new worktree will not contain it.
+      op_spec_state="ignored"
+    elif op_porc=$(git -C "$op_root" status --porcelain -- .specify 2>/dev/null); then
+      if [ -n "$op_porc" ]; then op_spec_state="uncommitted"; else op_spec_state="committed"; fi
+    else
+      op_spec_state="uncommitted"
+    fi
+  elif command -v specify >/dev/null 2>&1; then
+    op_init="true"
+  fi
+
+  if [ "$op_init_seen" = "true" ]; then
+    if [ "$op_init" != "true" ]; then
+      op_hdr "init follow-up" 0 | sed 's/ | ask them.*$/ | nothing to ask: specify init does not apply (specify is not on PATH, or .specify\/ exists)/'
+    elif [ "$op_init_flow" = "Superpowers Only" ]; then
+      op_hdr "init follow-up" 0 | sed 's/ | ask them.*$/ | nothing to ask: specify init does not apply (Superpowers Only needs no .specify\/)/'
+    else
+      op_hdr "init follow-up" 1
+      printf '%s\n' "ASK run specify init? | run specify init --here --force --integration claude | do not run it | WHY $op_init_flow needs .specify/, specify is on PATH and .specify/ does not exist; the command merges into the existing directory and may overwrite files of the same name (.specify/, .claude/skills/speckit-*); if you chose a new worktree, the new .specify/ is committed on the current branch first"
+    fi
+    exit 0
+  fi
+
+  # `--intent new`: the launch asked for a new flow, so the resume question is answered (new) unless an active record's
+  # worktree_path is this worktree: a second active record in one worktree is ambiguous, so that case still asks.
+  op_auto_new="false"
+  if [ "$op_intent_new" = "true" ] && [ "${#op_active[@]}" -gt 0 ]; then
+    op_auto_new="true"
+    op_here=$(cd "$op_root" 2>/dev/null && pwd -P) || op_here="$op_root"
+    for op_rec in "${op_active[@]}"; do
+      op_wt=$(awk '
+        { sub(/\r$/, "") }
+        NR == 1 { if ($0 != "---") exit; next }
+        /^---[ \t]*$/ { exit }
+        /^worktree_path:/ { v = $0; sub(/^worktree_path:[ \t]*/, "", v); sub(/[ \t]+#.*$/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v); gsub(/^["\047]|["\047]$/, "", v); print v; exit }' "$op_rec")
+      if [ -z "$op_wt" ]; then
+        # An isolation: checkout record has no worktree_path: it lives in the checkout that holds its file. That checkout is this
+        # worktree when the record file's own top level is (a record outside any git work tree belongs to none).
+        op_wt=$(git -C "$(dirname "$op_rec")" rev-parse --show-toplevel 2>/dev/null) || continue
+      fi
+      op_wt=$(flow_worktree_path "$(dirname "$op_rec")" "$op_wt")
+      op_wt_real=$(cd "$op_wt" 2>/dev/null && pwd -P) || op_wt_real="$op_wt"
+      if [ "${op_wt_real%/}" = "${op_here%/}" ]; then op_auto_new="false"; break; fi
+    done
+  fi
+
+  op_q=(); op_then=()
+  op_say=""
+  if [ "$op_auto_new" = "true" ]; then
+    op_say="SAY auto-decision: resume-or-new = new (the launch asks for a new flow; reverse: /supespec:flow resume)"
+  fi
+  if [ "${#op_active[@]}" -gt 0 ] && [ "$op_new" = "false" ] && [ "$op_auto_new" = "false" ]; then
+    op_res_opts=""; op_res_more=""; op_n=0
+    for op_rec in "${op_active[@]}"; do
+      op_n=$((op_n + 1))
+      if [ "$op_n" -le 3 ]; then
+        op_res_opts="${op_res_opts}resume $(display_rel "$op_rec") | "
+      else
+        op_res_more="${op_res_more:+$op_res_more, }$(display_rel "$op_rec")"
+      fi
+    done
+    op_res_why="$op_n active flow record(s) found; resume continues at the first stage that is neither done nor skipped, a new flow leaves the record active"
+    [ -n "$op_res_more" ] && op_res_why="$op_res_why; $((op_n - 3)) more not listed as options ($op_res_more): choose Other and name one"
+    op_res_state=""
+    for op_rec in "${op_active[@]}"; do
+      op_fact=$(op_state_fact "$op_rec") || op_fact=""
+      [ -z "$op_fact" ] || op_res_state="${op_res_state:+$op_res_state; }$op_fact"
+    done
+    [ -z "$op_res_state" ] || op_res_why="$op_res_why; build state: $op_res_state"
+    op_q+=("ASK resume or start a new flow? | ${op_res_opts}start a new flow | WHY $op_res_why")
+    op_then+=("THEN if the answer is start a new flow | flow-next --opening --new (with the same --flow flags)")
+    op_name="first round"
+  else
+    op_name="first round"; { [ "$op_new" = "true" ] || [ "$op_auto_new" = "true" ]; } && op_name="new-flow round"
+    [ "${#op_flows[@]}" -eq 0 ] && op_flows=("Full" "Spec to Build" "Superpowers Only" "Spec Kit Plan Only")
+    op_flow_opts=""; op_flow_more=""; op_has_s2b="false"; op_n=0
+    for op_f in "${op_flows[@]}"; do
+      op_n=$((op_n + 1))
+      if [ "$op_n" -le 4 ]; then op_flow_opts="${op_flow_opts:+$op_flow_opts | }$op_f"; else op_flow_more="${op_flow_more:+$op_flow_more, }$op_f"; fi
+      [ "$op_f" = "Spec to Build" ] && op_has_s2b="true"
+    done
+    [ "${#op_flows[@]}" -eq 1 ] && op_flow_opts="$op_flow_opts | stop"
+    op_flow_why="only flows feasible with the installed vendors are offered; a named preset in docs/supespec/flows.md is offered beside the built-ins"
+    [ -n "$op_flow_more" ] && op_flow_why="$op_flow_why; $((op_n - 4)) more not listed as options ($op_flow_more): choose Other and name one"
+    op_q+=("ASK which flow? | $op_flow_opts | WHY $op_flow_why")
+    if [ "$op_has_s2b" = "true" ]; then
+      op_q+=("ASK run or skip the brainstorm? | run the brainstorm | skip the brainstorm (state a reason) | WHY used only if you chose Spec to Build; every other flow ignores this answer")
+    fi
+    case "$op_spec_state:$op_init" in
+      uncommitted:*)
+        op_q+=("ASK where should the flow work? | New worktree, committing .specify/ first (Recommended) | Current checkout | WHY .specify/ has uncommitted changes; a new worktree starts from a commit, so choosing it commits them on the current branch first") ;;
+      ignored:*)
+        op_q+=("ASK where should the flow work? | New worktree (Recommended; .specify/ is gitignored, so it is not committed and a new worktree will not contain it) | Current checkout | WHY .specify/ is ignored by git: nothing is committed for it, so a new worktree starts without it; choose Current checkout to keep using it, or un-ignore and commit it first") ;;
+      absent:true)
+        op_q+=("ASK where should the flow work? | New worktree (if you accept specify init, committing the new .specify/ first) (Recommended) | Current checkout | WHY specify init may be asked after the flow answer and adds .specify/; with a new worktree it is committed on the current branch first") ;;
+      *)
+        op_q+=("ASK where should the flow work? | New worktree (Recommended) | Current checkout | WHY a new worktree isolates the flow from this checkout") ;;
+    esac
+    # 0.11.0 Task 6 (config offer): the last question of the round, only when no orchkit config is found (ORCHKIT_CONFIG, or
+    # .supespec/orchkit.toml or the legacy .orchkit.toml walking up from here), the main worktree has no .supespec/orchkit-declined,
+    # and an integration branch can be detected (origin/HEAD, else the main worktree's current branch). 3 questions at most
+    # come before it, so the round stays at 4.
+    op_main=$(git -C "$op_root" worktree list --porcelain 2>/dev/null | awk '/^worktree / && !n++ { sub(/^worktree /, ""); print }') || op_main=""
+    if [ -n "$op_main" ] && [ "$(ad_config_walk oc_found_state "$op_root")" = none ] && [ ! -e "$op_main/.supespec/orchkit-declined" ]; then
+      op_br=$(git -C "$op_main" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null) || op_br=""
+      op_br="${op_br#origin/}"
+      [ -n "$op_br" ] || op_br=$(git -C "$op_main" branch --show-current 2>/dev/null) || op_br=""
+      if [[ "$op_br" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] && [[ "$op_br" != *..* ]]; then
+        op_q+=("ASK keep an orchkit config (.supespec/orchkit.toml) for this project? | yes, write a minimal config (Recommended) | no, never ask again | WHY no .supespec/orchkit.toml and no .supespec/orchkit-declined in the main worktree; a yes writes only [project] integration_branch = \"$op_br\" (the detected integration branch, not the example config) and also turns on the opt-in Bash wait-guard, which runs only where .supespec/orchkit.toml exists; a no records .supespec/orchkit-declined")
+        op_then+=("THEN if the config answer is yes | write .supespec/orchkit.toml holding only [project] integration_branch = \"$op_br\", then commit it (before a new worktree is created)")
+        op_then+=("THEN if the config answer is no | create .supespec/orchkit-declined in the main worktree and commit it")
+      fi
+    fi
+    [ "$op_progress_applies" = "true" ] && op_then+=("THEN after these answers | flow-next --opening --progress prints the progress page question")
+    [ "$op_init" = "true" ] && op_then+=('THEN after the flow answer | flow-next --opening --init "<chosen flow>" prints the specify init question only if that flow needs .specify/')
+  fi
+  # Every call holds at most 4 questions by construction (resume alone, or flow + brainstorm + worktree).
+  [ "${#op_q[@]}" -le 4 ] || { echo "flow-next --opening: internal error: more than 4 questions in one call" >&2; exit 1; }
+  # A split progress page: one fact line naming the next plan. A legacy page, nothing open or any error prints nothing.
+  # The page is repo data: the JSON is parsed, never evaluated, and control characters are dropped.
+  op_next=""
+  if [ -f "$op_root/$op_page" ]; then
+    op_orch="$(dirname "${BASH_SOURCE[0]}")/../../../bin/orchkit"
+    op_orch="$(cd "$(dirname "$op_orch")" 2>/dev/null && pwd)/orchkit" || op_orch=""
+    op_next=$(cd "$op_root" && "$op_orch" progress next --plan --limit 1 --json 2>/dev/null | python3 -I -c '
+import json, sys, unicodedata
+try:
+    row = json.load(sys.stdin)[0]
+    ident, title, path = ("".join(c for c in row[k] if unicodedata.category(c)[0] != "C").replace("|", "/")[:200] for k in ("id", "title", "path"))
+    sys.stdout.buffer.write(f"next plan | {ident} {title} | {path}".encode("utf-8", "replace"))
+except Exception:
+    pass
+' 2>/dev/null) || op_next=""
+  fi
+  op_hdr "$op_name" "${#op_q[@]}"
+  [ -z "$op_next" ] || printf '%s\n' "$op_next"
+  [ -z "$op_say" ] || printf '%s\n' "$op_say"
+  printf '%s\n' "${op_q[@]}"
+  [ "${#op_then[@]}" -eq 0 ] || printf '%s\n' "${op_then[@]}"
+  exit 0
+fi
+
+# ============================================================
+# 0.7.0 Task 7: `flow-next --approval-check PLAN [--record FILE]` and `flow-next --approval-round PLAN [--record FILE]`
+# (reference/autonomy.md, "Pre-approval classes"; skills/flow/bridge.md, "Pre-approvals"). Like --opening they need no feature
+# directory or record, so they are dispatched ahead of the positional checks.
+#
+# --approval-check: every task action of the classes outward / irreversible / spend / access / cost / opus must be listed in the plan's
+# `## Pre-approvals` table, named on the task's `Approvals:` line and approved (the row's Note starts `approved`; an `opus` row
+# is satisfied by the Opus allowance instead). Exit 0 prints `APPROVED ...` (a plan with no table and no match prints `WARN ...`);
+# exit 1 prints one `NOT-APPROVED ...` line per gap and each task a line names is PARKED by the controller (the others run).
+# Fail closed: a plan with a table and a task with no `Approvals:` line fails; a plan with no table and a keyword match fails;
+# an unreadable plan, keyword table, project-rules file or record prints `ASK could not read the plan ...` and exits 1.
+# The class of an action is detected from the keyword table in reference/autonomy.md plus the project's own rows in
+# .supespec/project-rules.md (`## Pre-approval keywords`); cost is a task `Estimate: $<n>` above `[approvals] budget_usd`
+# (a note only). Deletions, spend (a real purchase) and access changes are one-item actions: each row is its own
+# question and needs its own yes, which a blanket approval never gives. A merge or a deploy of the work after its gates
+# pass needs no row and is never asked (operator, 2026-12-22); a row that does more than merge or deploy is not exempt.
+# The Opus allowance is `[approvals] opus_root_cause` in the orchkit config, else the `opus-allowance: <N>` token on the
+# record's isolate row (--record); neither: no allowance is set and an Opus action fails.
+# --approval-round: the planning-end questions (at most 4) that approve the table's pending rows, plus
+# (0.9.0) the Opus allowance when neither the config nor the record sets it. The round never runs `orchkit pins` (it walks every
+# tracked test file, and the build gate calls the round on every step); the plan writer may run `orchkit pins <plan>` by hand.
+# ============================================================
+if [ "${1:-}" = "--approval-check" ] || [ "${1:-}" = "--approval-round" ]; then
+  pa_mode="${1#--approval-}"
+  pa_usage() { echo "usage: --approval-check PLAN [--record FILE] | --approval-round PLAN [--record FILE]" >&2; exit 2; }
+  pa_plan=""; pa_record=""; pa_count_only=""
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --record)
+        [ "$#" -ge 2 ] && [ -z "$pa_record" ] || pa_usage
+        case "$2" in ""|--*|*"|"*|*$'\n'*|*$'\r'*) pa_usage ;; esac
+        pa_record="$2"; shift 2 ;;
+      --opus-count) pa_count_only=1; shift ;;
+      -*) pa_usage ;;
+      *)
+        [ -z "$pa_plan" ] || pa_usage
+        case "$1" in ""|*"|"*|*$'\n'*|*$'\r'*) pa_usage ;; esac
+        pa_plan="$1"; shift ;;
+    esac
+  done
+  [ -n "$pa_plan" ] || pa_usage
+  repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || repo_root="$PWD"
+  # Fail closed: nothing is assumed approved when an input cannot be read.
+  pa_ask() {
+    printf '%s\n' "ASK could not read the plan for the approval check: $1 | fix it and run the check again | stop? | WHY fail closed: no action is assumed approved when the plan, the keyword table or the Opus allowance cannot be read"
+    exit 1
+  }
+  if [ ! -f "$pa_plan" ] || [ ! -r "$pa_plan" ]; then pa_ask "$(display_rel "$pa_plan") is missing, is not a file or cannot be read"; fi
+  if [ -n "$pa_record" ] && { [ ! -f "$pa_record" ] || [ ! -r "$pa_record" ]; }; then pa_ask "the flow record $(display_rel "$pa_record") is missing, is not a file or cannot be read"; fi
+
+  # The keyword table of reference/autonomy.md (beside this script's skill) and the project's extension.
+  pa_kw_file="$(dirname "$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")")/../../../reference/autonomy.md"
+  if [ ! -f "$pa_kw_file" ] || [ ! -r "$pa_kw_file" ]; then pa_ask "the keyword table reference/autonomy.md cannot be read"; fi
+  pa_read_kw() {
+    awk -F'|' -v want="$2" '
+      { sub(/\r$/, "") }
+      /^#+[ \t]/ { t = $0; sub(/^#+[ \t]+/, "", t); insec = (index(t, want) == 1); next }
+      !insec || !/^[ \t]*\|/ { next }
+      {
+        c = $2; k = $3; m = $4
+        gsub(/^[ \t]+|[ \t]+$/, "", c); gsub(/^[ \t]+|[ \t]+$/, "", k); gsub(/^[ \t]+|[ \t]+$/, "", m)
+        if (c == "Class" || c ~ /^:?-+:?$/) next
+        sub(/^`/, "", k); sub(/`$/, "", k)
+        if ((c != "outward" && c != "irreversible" && c != "spend" && c != "access" && c != "opus") || (m != "word" && m != "stem" && m != "exact" && m != "cmd") || k == "" || (m == "cmd" && k ~ /(^|[ \t])-/)) { printf "ERR\trow %d is not <class> | <keyword> | word, stem, exact or cmd (a cmd keyword holds no flag)\n", NR; next }
+        printf "%s\t%s\t%s\n", c, k, m
+      }' "$1"
+  }
+  pa_kw=$(pa_read_kw "$pa_kw_file" "Pre-approval classes")
+  case "$pa_kw" in *ERR*) pa_ask "the keyword table in reference/autonomy.md is damaged" ;; "") pa_ask "the keyword table in reference/autonomy.md has no rows" ;; esac
+  pa_proj="$repo_root/.supespec/project-rules.md"
+  if [ -e "$pa_proj" ] || [ -L "$pa_proj" ]; then
+    if [ ! -f "$pa_proj" ] || [ ! -r "$pa_proj" ]; then pa_ask "the project rules .supespec/project-rules.md cannot be read"; fi
+    pa_proj_kw=$(pa_read_kw "$pa_proj" "Pre-approval keywords")
+    case "$pa_proj_kw" in *ERR*) pa_ask "a keyword row in .supespec/project-rules.md is damaged (project-rules.md, section Pre-approval keywords)" ;; esac
+    [ -z "$pa_proj_kw" ] || pa_kw="$pa_kw"$'\n'"$pa_proj_kw"
+  fi
+
+  # The Opus allowance: the config's integer first, else the record's isolate-row token; neither means not set.
+  pa_allow=-1; pa_allow_src="none"; pa_allow_file=""
+  pa_plan_dir=$(dirname "$pa_plan")
+  pa_cfg_state=$(ad_config_walk ad_opus_file_state "$PWD" "$pa_plan_dir")
+  case "$pa_cfg_state" in
+    set\ *) pa_allow=$(ad_opus_file_value "${pa_cfg_state#set }"); pa_allow_src="config" ;;
+    unreadable\ *) pa_allow_src="unreadable"; pa_allow_file=$(basename "${pa_cfg_state#unreadable }") ;;
+  esac
+  # An unreadable config is not overridden by the record: it fails closed until it is fixed.
+  if [ "$pa_allow_src" = "none" ] && [ -n "$pa_record" ]; then
+    if pa_rec_val=$(ad_record_allowance "$pa_record"); then pa_allow="$pa_rec_val"; pa_allow_src="record"; fi
+  fi
+  # The Opus allowance question (round mode only): asked when neither the config nor the record sets it. 0 is a setting (not asked).
+  pa_opus_q=""
+  if [ "$pa_mode" = "round" ] && { [ "$pa_allow_src" = "none" ] || [ "$pa_allow_src" = "unreadable" ]; }; then pa_opus_q=$(ad_opus_question "$pa_cfg_state"); fi
+  # The largest Opus need already asked about (`opus-need: <M>` on the isolate row): the same need is not asked twice.
+  pa_answered=0
+  if [ -n "$pa_record" ]; then
+    pa_answered=$(awk -F'|' '/^\| *isolate *\|/ { n = split($4, p, ";"); for (i = 1; i <= n; i++) { x = p[i]; gsub(/^[ \t]+|[ \t\r]+$/, "", x); if (x ~ /^opus-need: [0-9]+$/) { sub(/^opus-need: /, "", x); if (x + 0 > m) m = x + 0 } } } END { print m + 0 }' "$pa_record")
+  fi
+  # 0.11.0 Task 6 (plan re-check after edits): a `plan-checked: <sha>` token on the record's isolate row (--record) says which commit
+  # the plan was checked at; the round warns when the plan file has commits since. No token (an older record) warns nothing.
+  pa_plan_warn=""
+  if [ "$pa_mode" = "round" ] && [ -n "$pa_record" ] && pa_pc_sha=$(ad_record_plan_checked "$pa_record"); then
+    pa_pc_git=(git -C "$pa_plan_dir")
+    if [ "$pa_pc_sha" = bad ] || ! "${pa_pc_git[@]}" cat-file -e "$pa_pc_sha^{commit}" 2>/dev/null; then
+      pa_plan_warn="WARN plan-checked token is not a commit of this repository; run the plan check again"
+    else
+      pa_pc_k=$("${pa_pc_git[@]}" rev-list --count "$pa_pc_sha..HEAD" -- "$(basename "$pa_plan")" 2>/dev/null) || pa_pc_k=0
+      [ "$pa_pc_k" -eq 0 ] || pa_plan_warn="WARN plan changed since check: $pa_pc_k commits"
+    fi
+  fi
+  # The cost ceiling: `[approvals] budget_usd` (absent or 0: no ceiling).
+  pa_bud_state=$(ad_config_walk pa_budget_file_state "$PWD" "$pa_plan_dir")
+  pa_bud_val=""; pa_bud_kind="none"; pa_bud_file=""
+  case "$pa_bud_state" in
+    set\ *) pa_bud_kind="set"; pa_bud_val="${pa_bud_state#set }" ;;
+    bad\ *|unreadable\ *) pa_bud_kind="${pa_bud_state%% *}"; pa_bud_file=$(basename "${pa_bud_state#* }") ;;
+  esac
+
+  # Wave A (operator ruling 3): a blanket approval is `approved: all (<plan path>)` in the Note of the record's ONE isolate row
+  # (a later `declined: all (<plan path>)` withdraws it: the last token for the plan stands). It names its plan, so it never
+  # carries over to another plan; a plan edited after the approval keeps it (a documented limit). No --record, no isolate row or
+  # more than one: no blanket (fail closed).
+  # Both sides are resolved to repo-root-relative paths: the checked plan against the working directory, a token against the repo root.
+  pa_norm() {
+    local p="$1" base="$2"
+    p=$(printf '%s' "$p" | sed 's#//*#/#g')
+    case "$p" in "$PWD"/*) p="$(pwd -P)/${p#"$PWD"/}" ;; /*) : ;; *) p="$base/$p" ;; esac
+    p=$(printf '%s' "$p" | awk -F/ '{ n = 0; for (i = 1; i <= NF; i++) { if ($i == "" || $i == ".") continue; if ($i == "..") { if (n > 0) n--; continue } s[++n] = $i } o = ""; for (i = 1; i <= n; i++) o = o "/" s[i]; print o }')
+    printf '%s' "${p#"$repo_root"/}"
+  }
+  pa_plan_ref=$(pa_norm "$pa_plan" "$(pwd -P)")
+  pa_blanket="none"
+  if [ -n "$pa_record" ]; then
+    while IFS=$'\t' read -r pa_bk_kind pa_bk_path; do
+      if [ "$pa_bk_kind" = "BAD" ]; then pa_blanket="none"; break; fi
+      [ "$(pa_norm "$pa_bk_path" "$repo_root")" = "$pa_plan_ref" ] && pa_blanket="$pa_bk_kind"
+    done < <(awk -F'|' '
+      { sub(/\r$/, "") }
+      /^\| Stage \| Status/ { t = 1; next }
+      t && /^\|/ {
+        st = $2; gsub(/^[ \t]+|[ \t]+$/, "", st)
+        if (st != "isolate") next
+        n++
+        note = $4; gsub(/^[ \t]+|[ \t]+$/, "", note)
+        m = split(note, part, /; /)
+        for (i = 1; i <= m; i++) {
+          x = part[i]; gsub(/^[ \t]+|[ \t]+$/, "", x)
+          if (x ~ /^(approved|declined): all \(.+\)$/) { kind = x; sub(/: all.*$/, "", kind); path = x; sub(/^[a-z]+: all \(/, "", path); sub(/\)$/, "", path); printf "%s\t%s\n", kind, path }
+        }
+      }
+      END { if (n != 1) print "BAD\t" }' "$pa_record")
+  fi
+
+  # A later part of a split plan counts its Opus tasks after those of the earlier parts: one allowance for the plan.
+  pa_prior=0
+  pa_stem="${pa_plan%.md}"
+  # A part number with a leading zero (part02 beside part2) would escape the shared count: refuse it, fail closed.
+  pa_base="$pa_stem"
+  [[ "$pa_stem" =~ ^(.+)-part[0-9]+$ ]] && [ -f "${BASH_REMATCH[1]}.md" ] && pa_base="${BASH_REMATCH[1]}"
+  for pa_part in "$pa_base"-part0*.md; do
+    pa_j="${pa_part#"$pa_base"-part}"; pa_j="${pa_j%.md}"
+    case "$pa_j" in *[!0-9]*) continue ;; esac
+    [ ! -e "$pa_part" ] || pa_ask "the part number of $(display_rel "$pa_part") has a leading zero: rename it"
+  done
+  if [ -z "$pa_count_only" ] &&[[ "$pa_stem" =~ ^(.+)-part([0-9]+)$ ]] && [ -f "${BASH_REMATCH[1]}.md" ]; then
+    pa_base="${BASH_REMATCH[1]}.md"; pa_k="${BASH_REMATCH[2]}"
+    for pa_part in "$pa_base" "${pa_base%.md}"-part*.md; do
+      pa_j="${pa_part#"${pa_base%.md}"}"; pa_j="${pa_j#-part}"; pa_j="${pa_j%.md}"
+      if [ "$pa_part" != "$pa_base" ]; then
+        case "$pa_j" in ''|*[!0-9]*) continue ;; esac
+        [ "$pa_j" -lt "$pa_k" ] || continue
+      fi
+      pa_n=$(bash "$(readlink -f "$0")" --approval-check "$pa_part" --opus-count ${pa_record:+--record "$pa_record"}) \
+        || pa_ask "the earlier part $(display_rel "$pa_part") could not be read"
+      pa_prior=$((pa_prior + pa_n))
+    done
+  fi
+
+  pa_rc=0
+  pa_out=$(awk -v prior="$pa_prior" -v countonly="$pa_count_only" -v mode="$pa_mode" -v kwdata="$pa_kw" -v task_re="$flow_next_task_heading_re" \
+    -v alw="$pa_allow" -v alw_src="$pa_allow_src" -v alw_file="$pa_allow_file" \
+    -v bkind="$pa_bud_kind" -v bval="$pa_bud_val" -v bfile="$pa_bud_file" \
+    -v blanket="$pa_blanket" -v answered="$pa_answered" -v planref="$pa_plan_ref" -v allowq="$pa_opus_q" -v planwarn="$pa_plan_warn" '
+    function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+    function isw(c) { return c ~ /^[A-Za-z0-9_]$/ }
+    # cmdhit: a cmd keyword is one or more command words (never a flag). The text is cut into simple commands at newlines and
+    # shell separators, each cut into tokens on any run of spaces or tabs; quotes and backticks are not token characters, a
+    # token trailing prose punctuation is dropped, and a token may carry a path (/usr/bin/rm). The keyword hits when its words
+    # are an in-order subsequence of one simple command tokens, so flags, their order, bundling and spacing never matter.
+    function cmdhit(text, kw,    t, w, nw, seg, nseg, s, tk, ntk, i, j, x, p) {
+      t = tolower(text)
+      gsub(/\\\n/, " ", t)
+      gsub(/["\047]|\*\*|__/, " ", t)
+      gsub(/\|\||&&|[;|&(){}<>`]/, "\n", t)
+      nw = split(tolower(kw), w, /[ \t]+/)
+      nseg = split(t, seg, "\n")
+      for (s = 1; s <= nseg; s++) {
+        ntk = split(seg[s], tk, /[ \t]+/); j = 1
+        for (i = 1; i <= ntk && j <= nw; i++) {
+          x = tk[i]; sub(/[.,:!?]+$/, "", x)
+          p = x; sub(/^.*\//, "", p)
+          if (x == w[j] || (j == 1 && p == w[j])) j++
+        }
+        if (j > nw) return 1
+      }
+      return 0
+    }
+    # hit: the keyword kw of match type ty in text. word and exact need a non-word character (or an edge) on both sides, stem
+    # only on the left; exact is case-sensitive; runs of spaces and tabs count as one space on both sides; cmd: see cmdhit.
+    function hit(text, kw, ty,    t, k, n, pos, i, lc, rc) {
+      if (ty == "cmd") return cmdhit(text, kw)
+      if (ty == "exact") { t = text; k = kw } else { t = tolower(text); k = tolower(kw) }
+      gsub(/[ \t]+/, " ", t); gsub(/[ \t]+/, " ", k)
+      n = length(k); pos = 1
+      while ((i = index(substr(t, pos), k)) > 0) {
+        i = pos + i - 1
+        lc = (i > 1) ? substr(t, i - 1, 1) : ""
+        rc = substr(t, i + n, 1)
+        if (!isw(lc) && (ty == "stem" || !isw(rc))) return 1
+        pos = i + 1
+      }
+      return 0
+    }
+    function tgap(s) { tg[++ntg] = s }
+    function gap(s) { g[++ng] = s }
+    # One item at a time (operator requirement 8): every spend and access row, and an outward or irreversible row or keyword
+    # that deploys or deletes, and every irreversible one. Each needs its own question and its own yes.
+    # A bare "drop" is ordinary prose, so it deletes only when it names stored data.
+    function datadrop(s,    t) { t = tolower(s); gsub(/[`"\047*]/, "", t); return t ~ /drop[a-z]* +(if exists +)?([a-z0-9_.-]+ +)?([a-z0-9_.-]+ +)?([a-z0-9_.-]+ +)?([a-z0-9_.-]+ +)?(table|database|column|schema|bucket|index|collection|user|role|view|record|row|data)/ }
+    function dels(s) { return datadrop(s) || tolower(s) ~ /delet|remov|destroy|wipe|purge|erase|truncat|shred|git clean|(^|[^a-z0-9_])rm([^a-z0-9_]|$)/ }
+    function dd(s) { return dels(s) || tolower(s) ~ /deploy|roll ?out/ }
+    # Operator ruling 2026-12-22: a merge or a deploy of the work after its gates pass, a plain push of the work branch and its
+    # own pull request are never asked. The exemption is an allow-list and fails closed: a row Action or a task line is exempt
+    # only when it consists wholly of the phrases below. Anything extra, quoted, compound or unknown keeps the usual asking.
+    function plainbranch(b,    l) {
+      l = tolower(b)
+      if (l ~ /^(main|master|head|gh-pages|production|prod|staging|develop|dev|trunk)$/) return 0
+      # Only a branch that looks like a work branch: a work prefix, or a numbered Spec Kit feature branch.
+      if (l !~ /^(feat|feature|fix|chore|docs|refactor|test)\/|^[0-9][0-9][0-9]-[a-z]/) return 0
+      return l !~ /(^|\/)release|[0-9]\.[0-9]/
+    }
+    function stdstep(x,    t, w, n) {
+      x = trim(x)
+      sub(/^([Tt]hen|[Rr]un)[ \t]+/, "", x)
+      if (x ~ /^`[^`]*`$/) x = substr(x, 2, length(x) - 2)
+      sub(/^Git /, "git ", x); sub(/^Gh /, "gh ", x)
+      if (x ~ /^git push( (-u|--set-upstream))? origin [A-Za-z0-9_][A-Za-z0-9_.\/-]*$/) { n = split(x, w, " "); return plainbranch(w[n]) }
+      if (x ~ /^gh pr create( (--fill|--fill-first|--draft))*$/) return 1
+      if (x ~ /^gh pr merge( #?[0-9]+)?( (-s|-m|-r|--squash|--merge|--rebase|--auto))*( (into|to) (main|master))?$/) return 1
+      t = tolower(x)
+      sub(/ (after|once) (the |its )?(gates|tests|checks|reviews) (pass|are green)$/, "", t)
+      if (t ~ /^merge( (the )?(pr|pull request|branch|work|feature branch|work branch))?( #?[0-9]+)?( (into|to) (main|master))?$/) return 1
+      if (t ~ /^(deploy|roll ?out)( (it|the (site|app|service|work|plugin|build|change|changes)))?( to (the )?[a-z0-9][a-z0-9_.-]*)?$/) return 1
+      if (t ~ /^push (the |this )?((work\047s|work|feature) )?branch( to origin)?$/) return 1
+      return t ~ /^(the )?post-(merge|deploy)( steps| checks)?$/
+    }
+    function stdline(x,    n, sg, i) {
+      x = trim(x)
+      sub(/^#+[ \t]+Task[ \t]+[0-9]+[ \t]*:?/, "", x); x = trim(x)
+      sub(/^([-*+]|[0-9]+\.)[ \t]+/, "", x); sub(/^\[[ xX]\][ \t]+/, "", x)
+      gsub(/\*\*/, "", x)
+      sub(/^Step[ \t]*[0-9]*[ \t]*:[ \t]*/, "", x)
+      sub(/^(Run|Then):[ \t]*/, "", x)
+      sub(/[ \t]*\.$/, "", x)
+      gsub(/(,[ \t]*|[ \t]+)(and[ \t]+)?then[ \t]+|,?[ \t]+and[ \t]+|,[ \t]+/, "\001", x)
+      n = split(x, sg, "\001")
+      for (i = 1; i <= n; i++) if (!stdstep(sg[i])) return 0
+      return n > 0
+    }
+    # gated: the task text with every wholly-standard line blanked. A backslash-continued command is one line; outside a fence a
+    # line whose paragraph goes on is never exempt; a task that changes directory or remote exempts no push or PR.
+    function gated(s,    n, l, i, j, m, x, fence, cont, moved, out) {
+      moved = (s ~ /(^|[^A-Za-z0-9_.\/-])(cd|pushd)[ \t]|GH_REPO|GH_HOST|GIT_DIR|git +remote|gh +repo +set-default/)
+      n = split(s, l, "\n")
+      for (i = 1; i <= n; i = j + 1) {
+        x = l[i]; j = i
+        while (x ~ /\\[ \t\r]*$/ && j < n) { sub(/\\[ \t\r]*$/, " ", x); j++; x = x l[j] }
+        if (x ~ /^[ \t]*```/) fence = !fence
+        cont = !fence && j < n && x !~ /^[ \t]*#/ && x !~ /\.[ \t\r]*$/ && l[j+1] !~ /^[ \t\r]*$|^[ \t]*([-*+][ \t]|[0-9]+\.[ \t]|[#>|]|```)|^[ \t]*(\*\*)?[A-Z][A-Za-z ]*[0-9]*:/
+        if (stdline(x) && !cont && !(moved && x ~ /[Pp]ush|[Gg]h +pr/)) out = out "\n"
+        else for (m = i; m <= j; m++) out = out l[m] "\n"
+      }
+      return out
+    }
+    function mdkw(kw) { return tolower(kw) ~ /^(deploy|deploys|deployment|merge|merges|roll ?out)$/ }
+    # money: an amount with a currency (a quoted or braced "$1" is a shell variable). Operator ruling after review 0172: any
+    # priced item that is not wholly a budget cap is spending and needs its own yes, so this errs on the side of asking.
+    function period(s) { return tolower(s) ~ /(a|per|each|every) (month|year)([^a-z]|$)|per (seat|user|hour|day|week)([^a-z]|$)|hourly|daily|weekly|monthly|yearly|annual|\/ ?(mo|month|yr|year|hr|hour|day|wk|week)([^a-z]|$)/ }
+    function money(s,    t) { t = novars(tolower(s)); return t ~ /(\$|€|£) ?[0-9]|[0-9] ?(€|£)|[0-9][km]? ?(usd|eur|gbp|dollars?|euros?)([^a-z0-9_]|$)|(^|[^a-z0-9_])(usd|eur|gbp) ?[0-9]/ }
+    # novars: without a quoted "$1" and without braces whose $N are all one digit; braces holding $50 or $4.99 are kept.
+    function novars(t,    out, g) {
+      gsub(/["\047`]\$[0-9]["\047`]/, "", t)
+      while (match(t, /\{[^}]*\}/)) {
+        g = substr(t, RSTART, RLENGTH)
+        out = out substr(t, 1, (g ~ /\$[0-9]/ && g !~ /\$[0-9]([0-9]|[.,][0-9])/) ? RSTART - 1 : RSTART + RLENGTH - 1)
+        t = substr(t, RSTART + RLENGTH)
+      }
+      return out t
+    }
+    # scrub: task text without its shell variables: a quoted or braced $1, a lone $0, and a lone $N inside code.
+    function scrub(s, fence,    t, n, p, i, x, out, c, d) {
+      t = novars(tolower(s))
+      n = split(t, p, "`")
+      for (i = 1; i <= n; i++) {
+        x = p[i]
+        while (match(x, /\$[0-9]/)) {
+          c = substr(x, RSTART + 2, 1); d = substr(x, RSTART + 3, 1)
+          if (c ~ /[0-9]/ || (c ~ /[.,]/ && d ~ /[0-9]/) || period(x) || (substr(x, RSTART + 1, 1) != "0" && !fence && (i % 2 == 1 || i == n))) out = out substr(x, 1, RSTART + 1)
+          else out = out substr(x, 1, RSTART - 1)
+          x = substr(x, RSTART + 2)
+        }
+        out = out x " "
+      }
+      return out
+    }
+    # amounts: the numbers written with a currency, as " 12 4 ".
+    function amounts(t,    m, out) {
+      while (match(t, /(\$|€|£) ?[0-9][0-9.,]*[km]?|(usd|eur|gbp) ?[0-9][0-9.,]*[km]?|[0-9][0-9.,]*[km]? ?(usd|eur|gbp|dollars?|euros?|€|£)/)) {
+        m = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
+        gsub(/[^0-9.,km]/, "", m); gsub(/,/, "", m); sub(/\.+$/, "", m); sub(/\.00$/, "", m)
+        out = out " " m
+      }
+      return out " "
+    }
+    # capclause: the sentence says a budget cap and nothing else. An allow-list: anything more, or unknown, is a price.
+    function capclause(x,    a, w, e) {
+      x = trim(x)
+      sub(/^([-*+>]|[0-9]+\.)[ \t]+/, "", x); sub(/^\[[ x]\][ \t]+/, "", x)
+      gsub(/\*\*/, "", x)
+      sub(/^step[ \t]*[0-9]*[ \t]*:[ \t]*/, "", x)
+      sub(/[ \t]*[.;!?]+$/, "", x)
+      a = "(about |around )?((\\$|€|£) ?[0-9][0-9.,]*[km]?( ?(usd|eur|gbp))?|(usd|eur|gbp) ?[0-9][0-9.,]*[km]?|[0-9][0-9.,]*[km]? ?(usd|eur|gbp|dollars?|euros?|€|£))"
+      w = "(the )?(whole |entire |total )?(run|build|task|work|plan|cost|costs|spend|spending|total|bill)( cost| costs| spend| total)?"
+      e = "( (in total|in all|total|overall|all told|of tokens|at list price|for (this |the )?(whole )?(run|build|task|work|plan|branch)))*$"
+      return x ~ ("^((keep|hold) " w " (under|below|within|at or below|at most|to at most|to under)|(cap|limit) " w " (at|to)|(stop|abort|pause) at|(the )?(total |overall )?((run|build|task|work|plan)(\047s)? )?(budget|budget cap|budget limit|spend cap|spending cap|cost cap|cap|ceiling|spend limit|spending limit|cost limit)( for (this |the )?(whole )?(run|build|task|work|plan))?( is|:| of)?( at most)?|" w " (must |should )?(stay|stays|remain|remains) (under|below|within|at most)|(do not|don\047t|never) (spend|exceed)( more than)?) " a e)
+    }
+    function spendword(s,    i) { for (i = 1; i <= nkw; i++) if (kc[i] == "spend" && hit(s, kk[i], kt[i])) return 1; return 0 }
+    # Test data. A quoted string literal in test code or in a test fixture file is data, not a price. Everything else is
+    # still asked: prose, comments, unquoted amounts, shell or unlabelled blocks, other code, an unclosed block.
+    function testline(x) { return x ~ /^[ \t]*(async[ \t]+)?def[ \t]+test_|^[ \t]*(await[ \t]+)?(it|test|describe)(\.[a-z]+)?\([ \t]*["\047`]|^[ \t]*func[ \t]+Test|#\[(tokio::)?test\]|^[ \t]*@Test|self\.assert[A-Za-z]*\(/ }
+    # testdata: sets out[i] for each line of a closed code block that defines a test, or that the line before introduces
+    # as a test or fixture file and does nothing else. A block holding a /* comment is left as written.
+    function testdata(l, n, out,    i, j, k, lang, prev, is) {
+      split("", out)
+      for (i = 1; i <= n; i++) {
+        if (l[i] !~ /^[ \t]*```/) { if (l[i] !~ /^[ \t\r]*$/) prev = l[i]; continue }
+        lang = tolower(l[i]); sub(/^[ \t]*```[ \t]*/, "", lang); sub(/[^a-z0-9].*$/, "", lang)
+        for (j = i + 1; j <= n && l[j] !~ /^[ \t]*```[ \t\r]*$/; j++) ;
+        if (j > n) return
+        is = (prev ~ /^[ \t]*(-[ \t]+)?(\*\*)?((Create|Modify|Add|Write|Test)( the)?( (test|fixture)( file)?)?:?(\*\*)?[ \t]+)?`?([A-Za-z0-9_.-]+\/)*((tests?|fixtures|testdata|__tests__)\/[A-Za-z0-9_.\/-]+|[A-Za-z0-9_.-]+[._](test|spec)\.(js|jsx|mjs|ts|tsx))`?\**:\**[ \t\r]*$/)
+        for (k = i + 1; k < j; k++) if (testline(l[k])) is = 1
+        for (k = i + 1; k < j; k++) if (index(l[k], "/*")) is = 0
+        if (is && index(" python py javascript js jsx mjs typescript ts tsx go golang rust rs java kotlin kt ruby rb c cpp csharp cs php swift scala json ", " " lang " "))
+          for (k = i + 1; k < j; k++) out[k] = 1
+        i = j; prev = ""
+      }
+    }
+    # unliteral: a test-data line with each string literal that holds an amount emptied. A comment is left as written.
+    function unliteral(s,    out, i, j, n, c, d, lit) {
+      if (s ~ /^[ \t]*\*/) return s
+      n = length(s); i = 1
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "#" || substr(s, i, 2) == "//" || substr(s, i, 2) == "/*") break
+        if (c != "\"" && c != "\047" && c != "`") { out = out c; i++; continue }
+        for (j = i + 1; j <= n; j++) { d = substr(s, j, 1); if (d == "\\") j++; else if (d == c) break }
+        if (j > n) break
+        lit = substr(s, i, j - i + 1)
+        out = out (money(lit) ? c c : lit); i = j + 1
+      }
+      return out substr(s, i)
+    }
+    # prices: the distinct amounts of a task that no spend keyword names, one action each. Each needs a spend row that states it.
+    function prices(s, out,    n, l, i, j, k, c, x, fence, na, am, a, m, seen, data) {
+      n = split(s, l, "\n")
+      testdata(l, n, data)
+      for (i = 1; i <= n; i++) {
+        if (l[i] ~ /^[ \t]*```/) { fence = !fence; continue }
+        x = scrub((i in data) ? unliteral(l[i]) : l[i], fence); gsub(/[.;!?][ \t]+/, "\001", x)
+        k = split(x, c, "\001")
+        for (j = 1; j <= k; j++) {
+          if (!money(c[j]) || capclause(c[j]) || spendword(c[j])) continue
+          na = split(amounts(c[j]), am, " ")
+          for (a = 1; a <= na; a++) if (!(am[a] in seen)) { seen[am[a]] = 1; out[++m] = am[a] }
+        }
+      }
+      return m + 0
+    }
+    function states(s, kw) { return index(amounts(tolower(s)), " " substr(kw, length("a price: ") + 1) " ") > 0 }
+    function billing(s) { return period(s) || money(s) || tolower(s) ~ /billed/ }
+    # An exempt row: outward (never irreversible), no amount or billing words, an Action wholly of standard steps, and no
+    # listed action that its task still has to get approved.
+    function mdrow(k,    i, t, c, j) {
+      c = rcls[k]
+      if (c != "outward" || money(ract[k]) || billing(rcost[k])) return 0
+      if (!stdline(ract[k])) return 0
+      for (t = 1; t <= ntask; t++) if (has_task(rtask[k], tnum[t])) for (j = 1; j <= nkeep[t, c]; j++) if (hit(ract[k], ak[t, c, j], at[t, c, j])) return 0
+      for (i = 1; i <= nkw; i++) if (kc[i] != "outward" && !mdkw(kk[i]) && hit(ract[k], kk[i], kt[i])) return 0
+      return 1
+    }
+    # An outward or irreversible row that spends or changes access is one item too, whatever its class says.
+    function spacc(s,    i) { for (i = 1; i <= nkw; i++) if ((kc[i] == "spend" || kc[i] == "access") && hit(s, kk[i], kt[i])) return 1; return 0 }
+    function single(k) { if (mdrow(k)) return 0; return rcls[k] == "spend" || rcls[k] == "access" || rcls[k] == "irreversible" || (rcls[k] == "outward" && (dd(ract[k]) || spacc(ract[k]) || billing(rcost[k]) || money(ract[k]))) }
+    function gap1(s, one) { gap(s); if (one) gs[ng] = 1 }
+    function digits(s,    d) { d = s; gsub(/[^0-9]+/, " ", d); return trim(d) }
+    function has_task(cell, n,    d, a, i, m) { d = digits(cell); m = split(d, a, " "); for (i = 1; i <= m; i++) if (a[i] + 0 == n + 0) return 1; return 0 }
+    function refused(s) { return tolower(s) ~ /^approved: (no|not|nope|never|wait|hold|don.?t|do not|declined?|den(y|ied)|reject(ed)?)([^a-z]|$)|not yet/ }
+    # Only a clear yes approves: the answer is yes, or the label of the approving option (reference/autonomy.md).
+    function clearyes(s, k,    a) {
+      a = tolower(s); sub(/^approved: /, "", a); sub(/[ \t]*\.?$/, "", a)
+      # A bundled label answers only the rows a round bundles, never a one-item row.
+      if (a == "approve the outward ones only") return rcls[k] == "outward" && !single(k)
+      if (a ~ /^approve all [0-9]+ listed$/) return !single(k)
+      return a ~ /^(yes|approved?|ok|okay|op|operator( checked)?(, planning end)?|approve this one( only)?)$/
+    }
+    function rstate(k,    n, i, np, p) {
+      n = rnote[k]
+      # An approval appended to an approval is still that approval: it is never asked a third time.
+      if (n ~ /; /) {
+        np = split(n, p, /; /)
+        for (i = 1; i <= np; i++) if (p[i] !~ /^approved: ./ || !clearyes(p[i], k)) return "bad"
+        return "approved"
+      }
+      if (n ~ /^approved: ./) return refused(n) ? "declined" : (clearyes(n, k) ? "approved" : "pending")
+      if (n ~ /^declined: ./) return "declined"
+      return "pending"
+    }
+    function addtext(t, line) { tx[t] = tx[t] line "\n" }
+    function row(line,    n, c, i, last, cells, nc, allsep, k) {
+      line = trim(line)
+      n = split(line, c, "|")
+      last = (line ~ /\|$/) ? n - 1 : n
+      nc = 0
+      for (i = 2; i <= last; i++) cells[++nc] = trim(c[i])
+      allsep = 1
+      for (i = 1; i <= nc; i++) if (cells[i] !~ /^:?-+:?$/) allsep = 0
+      if (allsep) return
+      if (!hdr) {
+        for (i = 1; i <= nc; i++) col[tolower(cells[i])] = i
+        if (!("id" in col) || !("class" in col) || !("action" in col) || !("task" in col) || !("cost" in col) || !("note" in col)) hdr_bad = "the Pre-approvals table header must be | ID | Class | Action | Task | Cost | Note |"
+        hdr = 1; return
+      }
+      k = ++nrow
+      rid[k] = cells[col["id"]]; rcls[k] = cells[col["class"]]; ract[k] = cells[col["action"]]
+      rtask[k] = cells[col["task"]]; rcost[k] = cells[col["cost"]]; rnote[k] = cells[col["note"]]
+    }
+    BEGIN {
+      nkw = split(kwdata, kl, "\n")
+      for (i = 1; i <= nkw; i++) { split(kl[i], f, "\t"); kc[i] = f[1]; kk[i] = f[2]; kt[i] = f[3] }
+      ncl = split("outward irreversible spend access cost opus", cls, " ")
+    }
+    {
+      line = $0; sub(/\r$/, "", line)
+      if (line ~ /^[ \t]*```/) { infence = !infence; if (!insec && cur > 0) addtext(cur, line); next }
+      if (!infence && line ~ /^#+[ \t]+Pre-approvals[ \t]*$/) { sections++; insec = 1; next }
+      if (!infence && line ~ task_re) {
+        insec = 0; cur = ++ntask
+        match(line, /Task[ \t]+[0-9]+/); tnum[cur] = digits(substr(line, RSTART, RLENGTH))
+        addtext(cur, line); next
+      }
+      if (!infence && line ~ /^#+[ \t]/) insec = 0
+      if (insec) { if (!infence && line ~ /^[ \t]*\|/) row(line); next }
+      if (cur == 0) next
+      if (!infence && line ~ /^[ \t]*(-[ \t]+)?(\*\*)?Approvals:(\*\*)?/) {
+        v = line; sub(/^[ \t]*(-[ \t]+)?(\*\*)?Approvals:(\*\*)?/, "", v)
+        nappr[cur]++; apprval[cur] = trim(v); next
+      }
+      if (!infence && line ~ /^[ \t]*(-[ \t]+)?(\*\*)?Estimate:(\*\*)?/) {
+        v = line; sub(/^[ \t]*(-[ \t]+)?(\*\*)?Estimate:(\*\*)?/, "", v)
+        nest[cur]++; estval[cur] = trim(v); next
+      }
+      addtext(cur, line)
+    }
+    END {
+      if (ntask == 0) { print "FATAL\tthe plan has no task headings"; exit 3 }
+      hastable = (sections > 0)
+      if (sections > 1) tgap("NOT-APPROVED plan: more than one ## Pre-approvals section (the plan is damaged)")
+      if (hastable && sections == 1 && !hdr) tgap("NOT-APPROVED plan: the ## Pre-approvals section has no table")
+      if (hdr_bad != "") tgap("NOT-APPROVED plan: " hdr_bad)
+      if (hdr_bad == "") for (k = 1; k <= nrow; k++) {
+        if (rid[k] !~ /^[A-Za-z][A-Za-z0-9._-]*$/) tgap("NOT-APPROVED " (rid[k] == "" ? "row " k : rid[k]) ": the row id is empty or not a plain id")
+        else if (rid[k] in rowidx) tgap("NOT-APPROVED " rid[k] ": the id is used by more than one row")
+        else rowidx[rid[k]] = k
+        if (rcls[k] != "outward" && rcls[k] != "irreversible" && rcls[k] != "cost" && rcls[k] != "spend" && rcls[k] != "access" && rcls[k] != "opus") tgap("NOT-APPROVED " rid[k] ": the class must be outward, irreversible, cost or opus (or spend, access)")
+        if (ract[k] == "" || rcost[k] == "") tgap("NOT-APPROVED " rid[k] ": row needs Action and Cost text (the approval question must explain the action and its cost if wrong)")
+      }
+      # A cost row is a note only when it is a task estimate. One that names a purchase, or an amount for a task with no
+      # Estimate line, is real spending.
+      for (k = 1; k <= nrow; k++) if (rcls[k] == "cost") {
+        est = 0; real = 0
+        for (t = 1; t <= ntask; t++) if (has_task(rtask[k], tnum[t])) { if (nest[t] > 0) est = 1 }
+        for (i = 1; i <= nkw; i++) if (kc[i] == "spend" && hit(ract[k], kk[i], kt[i])) real = 1
+        if (real || (!est && billing(ract[k] " " rcost[k]))) rcls[k] = "spend"
+      }
+      # Detect the classes of every task.
+      nopus = 0
+      for (t = 1; t <= ntask; t++) {
+        for (ci = 1; ci <= ncl; ci++) {
+          c = cls[ci]
+          if (c == "cost") continue
+          # EVERY distinct keyword that hits is an action of the task; a more specific keyword that contains another detected
+          # one (--force beside force) is not asked for separately.
+          nd = 0
+          # A declined older plan keeps every step as a gap: the decline for this plan is more specific than the standing ruling.
+          std = (blanket == "declined" && !hastable) ? tx[t] : gated(tx[t])
+          for (i = 1; i <= nkw; i++) if (kc[i] == c && hit((c == "outward" || mdkw(kk[i])) ? std : tx[t], kk[i], kt[i])) {
+            dup = 0; for (j = 1; j <= nd; j++) if (dk[j] == kk[i]) dup = 1
+            if (!dup) { nd++; dk[nd] = kk[i]; dt[nd] = kt[i] }
+          }
+          nkeep[t, c] = 0
+          for (j = 1; j <= nd; j++) {
+            drop = 0
+            for (l = 1; l <= nd; l++) if (l != j && index(tolower(dk[j]), tolower(dk[l])) > 0 && (length(dk[j]) > length(dk[l]) || (length(dk[j]) == length(dk[l]) && j > l))) drop = 1
+            if (!drop) { nkeep[t, c]++; ak[t, c, nkeep[t, c]] = dk[j]; at[t, c, nkeep[t, c]] = dt[j] }
+          }
+          # A price written in the task is spending even when no spend keyword names it, one action for each amount.
+          np = (c == "spend") ? prices(tx[t], pk) : 0
+          for (j = 1; j <= np; j++) { nkeep[t, c]++; ak[t, c, nkeep[t, c]] = "a price: " pk[j]; at[t, c, nkeep[t, c]] = "money" }
+          if (nkeep[t, c] > 0) m[t, c] = ak[t, c, 1]
+        }
+        if (nest[t] > 1) costnote("T" tnum[t] " cost: more than one Estimate line")
+        else if (nest[t] == 1) {
+          if (estval[t] !~ /^\$[0-9]+(\.[0-9]+)?$/) costnote("T" tnum[t] " cost: the Estimate line is not $<number> in USD (got \"" estval[t] "\")")
+          else if (bkind == "set") {
+            if (bval + 0 > 0 && substr(estval[t], 2) + 0 > bval + 0) costnote("T" tnum[t] " cost: Estimate: " estval[t] " exceeds budget_usd " bval)
+          } else if (bkind == "bad") costnote("T" tnum[t] " cost: budget_usd in the orchkit config (" bfile ") is not a plain number, so the Estimate is not compared with it")
+          else if (bkind == "unreadable") costnote("T" tnum[t] " cost: the orchkit config could not be read (" bfile "), so the Estimate is not compared with budget_usd")
+        }
+        if (m[t, "opus"] != "") oset[t] = 1
+      }
+      for (k = 1; k <= nrow; k++) if (rcls[k] == "opus") for (t = 1; t <= ntask; t++) if (has_task(rtask[k], tnum[t])) oset[t] = 1
+      own = 0; for (t = 1; t <= ntask; t++) if (oset[t]) own++
+      if (countonly != "") { print own; exit 0 }
+      nopus = own ? prior + 0 : 0
+      for (t = 1; t <= ntask; t++) if (oset[t]) { nopus++; if (nopus > (alw + 0)) parked = parked (parked == "" ? "" : ", ") "T" tnum[t] }
+      if (mode == "round" && hastable) { round(); exit 0 }
+
+      # ---- check ----
+      for (t = 1; t <= ntask; t++) {
+        n = tnum[t]
+        if (!hastable) {
+          for (ci = 1; ci <= ncl; ci++) {
+            c = cls[ci]
+            if (m[t, c] == "") continue
+            # No table to approve against: a numeric allowance (config or record) covers the first <allowance> Opus tasks; the rest, an "ask" and an unreadable config stay parked.
+            if (c == "opus" && (alw_src == "config" || alw_src == "record") && prior + (++nopus_seen) <= alw + 0) { cv[++ncv] = "COVERED-BY-ALLOWANCE T" n " (opus-allowance " (alw + 0) ")"; continue }
+            if (nkeep[t, c] > 0) { for (j = 1; j <= nkeep[t, c]; j++) { gap1("NOT-APPROVED T" n " " c " (" ak[t, c, j] "): no ## Pre-approvals table in the plan", c == "spend" || c == "access" || (c == "irreversible" && ak[t, c, j] !~ /^drop/) || dd(ak[t, c, j]) || (ak[t, c, j] ~ /^drop/ && datadrop(tx[t]))); nact++ } }
+            else { gap("NOT-APPROVED T" n " " c " (" m[t, c] "): no ## Pre-approvals table in the plan"); nact++ }
+          }
+          continue
+        }
+        # No single Approvals: line is a gap a blanket approval covers, so the one-item checks below still run, against the rows
+        # that name this task.
+        noline = (nappr[t] != 1)
+        if (noline) gap("NOT-APPROVED T" n ": " (nappr[t] == 0 ? "no" : "more than one") " Approvals: line")
+        v = noline ? "" : apprval[t]; ntok = split(v, tk, /[ \t,]+/)
+        delete have
+        nn = 0; bad = 0; nid = 0
+        if (noline) for (k = 1; k <= nrow; k++) if (has_task(rtask[k], n)) have[rcls[k]] = have[rcls[k]] " " rid[k]
+        for (i = 1; i <= ntok; i++) {
+          tok = tk[i]; if (tok == "") continue
+          if (tok == "none") { nn++; continue }
+          nid++
+          if (tok !~ /^[A-Za-z][A-Za-z0-9._-]*$/) { gap("NOT-APPROVED T" n ": \"" tok "\" on the Approvals: line is not a row id"); bad = 1; continue }
+          if (!(tok in rowidx)) { gap("NOT-APPROVED T" n ": " tok " is not in the Pre-approvals table"); bad = 1; continue }
+          k = rowidx[tok]
+          if (!has_task(rtask[k], n)) { gap("NOT-APPROVED T" n ": " tok " is for task " digits(rtask[k]) ", not task " n); bad = 1; continue }
+          have[rcls[k]] = have[rcls[k]] " " tok
+        }
+        if (nn > 0 && nid > 0) gap("NOT-APPROVED T" n ": \"none\" cannot be listed together with a row id on the Approvals: line")
+        else if (nn == 0 && nid == 0 && !noline) gap("NOT-APPROVED T" n ": the Approvals: line is empty (write none or the row ids)")
+        for (ci = 1; ci <= ncl; ci++) {
+          c = cls[ci]
+          if (m[t, c] == "") continue
+          ids = trim(have[c])
+          if (c == "opus") {
+            if (noline) continue
+            nact++
+            if (ids == "") { gap("NOT-APPROVED T" n " " c " (" m[t, c] "): unlisted: no " c " row is named on this task\047s Approvals line"); continue }
+            if (c == "opus") {
+              if (alw_src == "none") { gap("NOT-APPROVED T" n " opus (" m[t, c] "): no Opus allowance is set ([approvals] opus_root_cause in the orchkit config, or opus-allowance: <N> on the isolate row of the record)"); ptl++ }
+              else if (alw_src == "unreadable") { gap("NOT-APPROVED T" n " opus (" m[t, c] "): the orchkit config could not be read (" alw_file "), so no Opus allowance can be assumed"); ptl++ }
+              else if (alw + 0 == 0) { gap("NOT-APPROVED T" n " opus (" m[t, c] "): the Opus allowance is 0 (no Opus)"); ptl++ }
+              continue
+            }
+            nid2 = split(ids, il, " ")
+            for (i = 1; i <= nid2; i++) {
+              k = rowidx[il[i]]; st = rstate(k)
+              if (st != "approved") gap("NOT-APPROVED T" n " " c " (" m[t, c] "): " il[i] " is not approved (Note: " (rnote[k] == "" ? "empty" : rnote[k]) ")")
+            }
+            continue
+          }
+          # outward, irreversible, spend and access: each detected action needs an approved row, named on the line, whose Action describes it.
+          for (j = 1; j <= nkeep[t, c]; j++) {
+            kw = ak[t, c, j]; mt = at[t, c, j]; one = (c == "spend" || c == "access" || (c == "irreversible" && kw !~ /^drop/) || dd(kw) || (kw ~ /^drop/ && datadrop(tx[t])))
+            if (noline && !one) continue
+            nact++
+            if (ids == "") { gap1("NOT-APPROVED T" n " " c " (" kw "): unlisted: no " c " row is named on this task\047s Approvals line", one); continue }
+            nid2 = split(ids, il, " "); nmatch = 0; cov = 0; badrows = ""
+            for (i = 1; i <= nid2; i++) {
+              k = rowidx[il[i]]
+              if (mdrow(k) || (mt == "money" ? !states(ract[k] " " rcost[k], kw) : !hit(ract[k], kw, mt))) continue
+              nmatch++
+              if (rstate(k) == "approved") cov = 1
+              else { gap1("NOT-APPROVED T" n " " c " (" kw "): " il[i] " is not approved (Note: " (rnote[k] == "" ? "empty" : rnote[k]) ")", one || single(k)); seen[n, k] = 1 }
+            }
+            if (nmatch == 0) gap1("NOT-APPROVED T" n " " c " (" kw "): unlisted: no " c " row named on this task " (mt == "money" ? "states that amount in its Action or Cost" : "describes \"" kw "\" in its Action"), one)
+          }
+        }
+        # A merge or deploy row needs no answer, but a recorded decline of it still parks its task.
+        for (k = 1; k <= nrow; k++) if ((single(k) || (mdrow(k) && rnote[k] != "" && rnote[k] != "pending")) && has_task(rtask[k], n) && rstate(k) != "approved" && !seen[n, k]) gap1("NOT-APPROVED T" n " " rcls[k] ": " rid[k] " is not approved (Note: " (rnote[k] == "" ? "empty" : rnote[k]) ")", 1)
+      }
+      if (mode == "round") { round(); exit 0 }
+      if (hastable && nopus > 0) {
+        if (alw_src == "none" && ptl == 0) gap("NOT-APPROVED plan opus: the plan has " nopus " Opus action(s) and no Opus allowance is set (parked: " parked_all() ")")
+        else if (alw_src == "unreadable" && ptl == 0) gap("NOT-APPROVED plan opus: the plan has " nopus " Opus action(s) and the orchkit config could not be read (" alw_file ")")
+        else if ((alw_src == "config" || alw_src == "record") && nopus > alw + 0 && !(alw + 0 == 0 && ptl > 0)) gap("NOT-APPROVED plan opus: the plan has " nopus " Opus action(s), the allowance is " alw + 0 " (parked: " parked ")")
+      }
+      for (i = 1; i <= ntg; i++) print tg[i]
+      # A blanket approval covers every action gap of the plan it names, never a damaged plan: the covered actions are listed.
+      # An Opus answer given beside it (a config or recorded allowance, 0 included) is the more specific one and wins for the
+      # Opus gaps; an unreadable config is no answer either, so Opus stays a gap then. The first line says which of the two.
+      if (ntg == 0 && blanket == "approved") {
+        excl = (alw_src == "config" || alw_src == "record" || alw_src == "unreadable")
+        ncov = 0; nrest = 0
+        for (i = 1; i <= ng; i++) {
+          x = g[i]
+          if (gs[i]) { rest[++nrest] = x; none1++; continue }
+          if (excl && x ~ /^NOT-APPROVED (T[0-9]+|plan) opus[ :(]/) { rest[++nrest] = x; continue }
+          if (x !~ /^NOT-APPROVED (T[0-9]+|plan) opus[ :(]/) nact_cov++
+          sub(/^NOT-APPROVED /, "COVERED ", x); cov_line[++ncov] = x
+        }
+        bhdr = "APPROVED-BLANKET " planref ": " (nact_cov + 0) " actions"
+        if (nopus > 0 && !excl) bhdr = bhdr "; " nopus " Opus tasks covered"
+        else if (nopus > 0 && nrest > none1) bhdr = bhdr "; Opus excluded (" (alw_src == "unreadable" ? "orchkit config unreadable" : "opus-allowance " (alw + 0)) ")"
+        else if (nopus > 0) bhdr = bhdr "; " nopus " Opus tasks within the allowance (opus-allowance " (alw + 0) ")"
+        if (none1 > 0) bhdr = bhdr "; deletions, spending, access changes and irreversible actions excluded"
+        print bhdr
+        for (i = 1; i <= ncv; i++) print cv[i]
+        for (i = 1; i <= ncov; i++) print cov_line[i]
+        for (i = 1; i <= nrest; i++) print rest[i]
+        printf "%s", cnotes
+        exit (nrest > 0 ? 1 : 0)
+      }
+      for (i = 1; i <= ng; i++) print g[i]
+      if (ntg + ng > 0) { for (i = 1; i <= ncv; i++) print cv[i]; printf "%s", cnotes; exit 1 }
+      if (!hastable) { print "WARN no ## Pre-approvals table in the plan; " (ncv > 0 ? ncv " Opus task(s) covered by the allowance, no other task matches the keyword list (an older plan: nothing else to approve)" : "no task matches the keyword list (an older plan: nothing to approve)"); for (i = 1; i <= ncv; i++) print cv[i] }
+      else print "APPROVED " ntask " task(s) checked, " (nact + 0) " action(s) of the pre-approval classes covered"
+      printf "%s", cnotes
+      exit 0
+    }
+    # budget_usd is a note, never a gap or a question: no dollar total asks (operator, 2026-12-22).
+    function costnote(msg) { cnotes = cnotes "NOTE " msg " (a note only: no dollar total asks or blocks)\n" }
+    function parked_all(    t, s) { for (t = 1; t <= ntask; t++) if (oset[t]) s = s (s == "" ? "" : ", ") "T" tnum[t]; return s }
+    # ---- round: the questions that approve the table ----
+    function round(    merged, k, nq, nopg, qa, qac, qao, qai, c, why, opts, then, q, notes, sep, nn, oldplan, x) {
+      if (planwarn != "") notes = planwarn "\n"
+      notes = notes cnotes
+      for (i = 1; i <= ntg; i++) notes = notes "NOTE the Pre-approvals table has a problem (" substr(tg[i], 14) "): run flow-next --approval-check to list every gap\n"
+      # One-item actions: one question each. No "approve all" option and no blanket approval ever answers one.
+      nsp = 0; nsg = 0
+      if (hastable) { for (k = 1; k <= nrow; k++) if (single(k) && rstate(k) != "approved" && rstate(k) != "declined") sp[++nsp] = rid[k] " (" rcls[k] ", Task " rtask[k] "): " ract[k] " -- cost if wrong: " rcost[k] }
+      else for (i = 1; i <= ng; i++) if (gs[i]) { nsg++; if (blanket != "declined") { x = g[i]; sub(/^NOT-APPROVED /, "", x); sub(/\):.*$/, ")", x); sp[++nsp] = x ": the plan text names it" } }
+      for (i = 1; i <= nsp; i++) spq[i] = "ASK approve this one item? | approve this one only | decline: park the task | WHY a deletion, spending, an access change, anything that cannot be undone or a deploy that does more than deploy needs its own yes: " sp[i]
+      spthen = (nsp > 0) ? "THEN ask each one-item question on its own and record its answer in that row only (an older plan: first add the ## Pre-approvals table with one row per item, and the Approvals: lines)" : ""
+      # Wave A: a recorded answer for the whole plan settles every question (a blanket approval, or the decline of an older plan).
+      if (blanket == "approved" || (blanket == "declined" && !hastable)) {
+        if (nsp > 0) {
+          print "APPROVALS pre-approvals | " nsp + (allowq != "") " question(s) | " blanket ": all (" planref ") is recorded and never covers deletions, spending, access changes or anything that cannot be undone; ask each one, at most 4 to one AskUserQuestion call"
+          for (i = 1; i <= nsp; i++) print spq[i]
+          if (allowq != "") { print allowq; print "THEN record the Opus answer as opus-allowance: <N> in the Note of the isolate row of the flow record (not in the plan)" }
+          printf "%s", notes
+          print spthen
+          return
+        }
+        if (allowq != "") {
+          print "APPROVALS pre-approvals | 1 question(s) | ask it in ONE AskUserQuestion call; " blanket ": all (" planref ") is recorded, so no action of the plan is asked, only the Opus allowance"
+          print allowq
+          printf "%s", notes
+          print "THEN record the Opus answer as opus-allowance: <N> in the Note of the isolate row of the flow record (not in the plan)"
+          return
+        }
+        print "APPROVALS pre-approvals | 0 question(s) | nothing to ask: " blanket ": all (" planref ") is recorded" (blanket == "approved" ? " for this plan, so every action in it is approved" : "; the flagged tasks stay parked")
+        printf "%s", notes
+        return
+      }
+      # An older plan (no table) whose tasks match the keyword list: ONE batched question for every flagged action of the plan.
+      if (!hastable && ng > nsg) {
+        oldplan = 1
+        print "WARN older plan: no ## Pre-approvals table; " ng - nsg " action(s) match the keyword list, so one batched question asks for all of them before the build (a keyword can be a false positive)"
+        for (i = 1; i <= ng; i++) { x = g[i]; if (gs[i]) continue; sub(/^NOT-APPROVED /, "", x); sub(/\):.*$/, ")", x); if (x ~ /^(T[0-9]+|plan) opus[ :(]/) nopg++; qac++; qa = qa (qa == "" ? "" : " ; ") x }
+      }
+      if (!oldplan) for (k = 1; k <= nrow; k++) {
+        if (rstate(k) == "approved" || rstate(k) == "declined" || single(k) || mdrow(k)) continue
+        if (rcls[k] == "outward" || rcls[k] == "irreversible") {
+          qac++; if (rcls[k] == "outward") qao++; else qai++
+          qa = qa (qa == "" ? "" : " ; ") rid[k] " (" rcls[k] ", Task " rtask[k] "): " ract[k] " -- cost if wrong: " rcost[k]
+        }
+      }
+      nq = 0
+      if (qac > 0) {
+        nq++
+        why = ""
+        if (qao > 0) why = why "outward means it leaves this machine or reaches other people and the flow cannot take it back (a push, a pull request, a message); "
+        if (qai > 0) why = why "irreversible means it destroys or rewrites something with no undo (a delete, a force operation, a migration); "
+        opts = "approve all " qac " listed"
+        if (qao > 0 && qai > 0) opts = opts " | approve the outward ones only"
+        if (oldplan) { opts = "approve every action in " planref ": " (qac - nopg) " actions, " nopus " Opus tasks"; why = "this older plan has no Pre-approvals table, so its tasks were read by the keyword list; " }
+        out[nq] = "ASK approve the listed outward and irreversible actions? | " opts " | approve none: park those tasks | WHY " why "the listed actions are: " qa
+      }
+      if (nopus > 0 && !oldplan) {
+        askop = 0; why = ""
+        if (alw_src == "none") { askop = 1; why = "and the allowance is not set" }
+        else if (alw_src == "unreadable") { askop = 1; why = "and the orchkit config could not be read (" alw_file "), so no allowance can be assumed" }
+        else if (alw_src == "record" && nopus > alw + 0 && nopus <= answered + 0) notes = notes "NOTE the Opus question was already answered for " answered " action(s) (allowance " alw + 0 "): the Opus tasks beyond it are parked, not asked again\n"
+        else if (alw_src == "record" && nopus > alw + 0) { askop = 1; why = "and the allowance recorded for this run is " alw + 0 "; you may answer the same again to keep it" }
+        else if (alw_src == "config" && nopus > alw + 0) notes = notes "NOTE the plan lists " nopus " Opus action(s) but the config allowance is " alw + 0 " (set in the orchkit config, which an answer cannot change): the Opus tasks beyond it are parked and asked in the next batch\n"
+        # 0.11.0 Task 6 (two Opus questions merged): when the allowance question is asked in this round too, it is the one Opus ask:
+        # its answer (up to N) is what approves the Opus actions of the plan, so a second question about the same dispatches is not put.
+        if (askop && allowq != "") { allowq = allowq "; the plan lists " nopus " Opus action(s): an allowance of at least " nopus " approves them, a smaller one parks the Opus tasks beyond it"; askop = 0; merged = 1 }
+        if (askop) {
+          nq++
+          opts = "allow " nopus " Opus dispatch(es)"
+          if (alw_src == "record" && alw + 0 > 0) opts = opts " | keep " alw + 0 ": park the Opus tasks beyond it"
+          out[nq] = "ASK approve the Opus dispatches in the plan? | " opts " | allow none: park every Opus task | WHY an Opus dispatch runs the largest, slowest and most expensive model, so the cost if wrong is money and time spent on runs you did not want; the plan needs " nopus " Opus action(s) " why
+          opusq = 1
+        }
+      }
+      # Every round offers "approve every action in this plan" on its first question (the question of an older plan already is it).
+      # It names the plan and counts what it covers, Opus tasks included (the question beside it may be the Opus one).
+      if (nq > 0 && !oldplan) sub(/ \| WHY /, " | approve every action in " planref ": " (qac + 0) " actions, " nopus " Opus tasks | WHY ", out[1])
+      # The Opus allowance (0.9.0: moved here from the opening) comes last, after the "approve every action" option is on the first
+      # action question, so that option is never added to it.
+      # Fix round 1 (F3): the merged Opus question is the only one of the round (an Opus-only plan): it carries the blanket option that the
+      # question it replaced carried, so the plan can still be approved whole. With another question first, that one carries it.
+      # Fix round 2: AskUserQuestion takes 2 to 4 options, so `up to 2` makes room for it.
+      if (merged && nq == 0 && !oldplan) { sub(/ \| up to 2 \| /, " | ", allowq); sub(/ \| WHY /, " | approve every action in " planref ": " (qac + 0) " actions, " nopus " Opus tasks | WHY ", allowq) }
+      if (allowq != "") { nq++; out[nq] = allowq; allowask = 1 }
+      for (i = 1; i <= nsp; i++) out[++nq] = spq[i]
+      if (nq == 0) {
+        print "APPROVALS pre-approvals | 0 question(s) | nothing to ask: " (hastable ? "no pending row and the Opus allowance is settled" : "the plan has no ## Pre-approvals table")
+      } else {
+        print "APPROVALS pre-approvals | " nq " question(s) | ask them in ONE AskUserQuestion call, in the order printed; at most 4 here" (nq > 4 ? ", further calls past 4" : "")
+        for (i = 1; i <= nq; i++) print out[i]
+      }
+      printf "%s", notes
+      if (spthen != "") print spthen
+      if (nq > 0 && oldplan) {
+        print "THEN record approved: all (" planref ") in the Note of the isolate row of the flow record when the answer is the approve every action option, or declined: all (" planref ") when it is not (no \047; \047 and no \047|\047, joined to other tokens of the Note); it covers this plan only; then run flow-next --approval-check again: an approved plan goes on like a pre-approved one, a declined one parks its flagged tasks"
+      } else if (nq > 0) {
+        print "THEN record each answer in the Note cell of its row in the plan as approved: <answer> or declined: <answer> (no \047; \047 and no \047|\047); a declined row parks its tasks; then run flow-next --approval-check again. This plan edit is part of the accepting commit, not a B2 edit"
+        print "THEN when the answer is approve every action in " planref ", record approved: all (" planref ") in the Note of the isolate row of the flow record instead (not in the plan; no per-row Note is needed); it covers this plan only and never a deletion, spending, access change or anything that cannot be undone, and it still covers the plan after the plan is edited; an Opus answer given in the same round (allow none, or an allowance) is the more specific one and wins for the Opus tasks, the blanket covers the rest"
+        if (opusq) print "THEN record the Opus answer as opus-allowance: <N> in the Note of the isolate row of the flow record (not in the plan)"
+      }
+      if (opusq || allowask) print "THEN also record opus-need: " nopus " in the same Note, so this Opus question is not asked again for the same need"
+      if (allowask && !opusq) print "THEN record the Opus allowance answer as opus-allowance: <N> in the Note of the isolate row of the flow record (not in the plan)"
+    }
+  ' "$pa_plan") || pa_rc=$?
+  if [ "$pa_rc" -eq 3 ]; then pa_ask "$(display_rel "$pa_plan") has no task headings (the plan is empty or damaged)"; fi
+  [ -z "$pa_out" ] || printf '%s\n' "$pa_out"
+  exit "$pa_rc"
+fi
+
+# ============================================================
+# Task 22 (T104-T107): argument parsing (contracts/flow-next-cli.md
+# "Invocation", "Exclusive Flags Violation"). Dispatch order (controller
+# ruling, Task 22): the exclusive-flags check runs FIRST -- before
+# feature-dir/flow-record-file validation, before the FR-054 record read,
+# before any mode-specific logic -- so a caller can distinguish
+# "contradictory flags" from every other usage error regardless of which
+# positional argument would otherwise fail first. Flags are scanned in any
+# order from argument 3 onward; --plan-check may be immediately followed by
+# an optional <plan-file> (any token not itself starting with "--").
+# ============================================================
+measure_rerun_seen="false"
+plan_check_seen="false"
+reconcile_check_seen="false"
+auto_decision_seen="false"
+stray_args=()
+arg_index=2
+while [ "$arg_index" -lt "$#" ]; do
+  arg_index=$((arg_index + 1))
+  arg="${!arg_index}"
+  case "$arg" in
+    --measure-rerun)
+      measure_rerun_seen="true"
+      ;;
+    --reconcile-check)
+      reconcile_check_seen="true"
+      ;;
+    --auto-decision)
+      # 0.7.0: --auto-decision <stop-id> <row> <choice> <reason> (once-only guard probe; see reference/autonomy.md).
+      if [ "$auto_decision_seen" = "true" ]; then
+        echo "usage: --auto-decision given more than once" >&2
+        exit 2
+      fi
+      auto_decision_seen="true"
+      if [ $((arg_index + 4)) -gt "$#" ]; then
+        echo "usage: --auto-decision needs <stop-id> <row> <choice> <reason>" >&2
+        exit 2
+      fi
+      ad_stop="${@:$((arg_index + 1)):1}"
+      ad_row="${@:$((arg_index + 2)):1}"
+      ad_choice="${@:$((arg_index + 3)):1}"
+      ad_reason="${@:$((arg_index + 4)):1}"
+      arg_index=$((arg_index + 4))
+      ;;
+    --plan-check)
+      plan_check_seen="true"
+      next_index=$((arg_index + 1))
+      if [ "$next_index" -le "$#" ]; then
+        next_val="${!next_index}"
+        case "$next_val" in
+          --*) : ;;
+          *)
+            plan_check_file="$next_val"
+            arg_index="$next_index"
+            ;;
+        esac
+      fi
+      ;;
+    *)
+      stray_args+=("$arg")
+      ;;
+  esac
+done
+
+flags_seen_count=0
+for flag_seen in "$measure_rerun_seen" "$plan_check_seen" "$reconcile_check_seen"; do
+  if [ "$flag_seen" = "true" ]; then
+    flags_seen_count=$((flags_seen_count + 1))
+  fi
+done
+if [ "$flags_seen_count" -ge 2 ]; then
+  echo "usage: --measure-rerun, --plan-check and --reconcile-check are mutually exclusive" >&2
+  exit 2
+fi
+
+if [ "$auto_decision_seen" = "true" ] && [ "$flags_seen_count" -ge 1 ]; then
+  echo "usage: --auto-decision is exclusive with the other modes" >&2
+  exit 2
+fi
+
+if [ "$auto_decision_seen" = "true" ] && [ "${#stray_args[@]}" -gt 0 ]; then
+  echo "usage: --auto-decision takes exactly <stop-id> <row> <choice> <reason>; unexpected argument: ${stray_args[0]}" >&2
+  exit 2
+fi
+
+if [ "${#stray_args[@]}" -gt 0 ]; then
+  echo "usage: unknown flag or extra argument: ${stray_args[0]}" >&2
+  exit 2
+fi
+
+if [ "$auto_decision_seen" = "true" ]; then
+  mode="auto-decision"
+elif [ "$measure_rerun_seen" = "true" ]; then
+  mode="measure-rerun"
+elif [ "$plan_check_seen" = "true" ]; then
+  mode="plan-check"
+elif [ "$reconcile_check_seen" = "true" ]; then
+  mode="reconcile-check"
+fi
+
+# Validate feature-dir. Normal mode accepts a feature-dir that does not exist yet (the record's
+# `feature_dir: pending`, or the path speckit-specify has not created): every stage before specify, and every stage
+# of the Superpowers Only flow, runs with no Spec Kit directory on disk (operator ruling 2026-10-21, option a).
+# Only the modes and the gate that read spec.md, tasks.md or the plan from it need it to exist: --measure-rerun,
+# --plan-check and --reconcile-check here, and the Sliceability and Coverage Gate below. An empty argument is a
+# usage error in every mode.
+fd_must_exist="false"
+[ "$mode" != "normal" ] && fd_must_exist="true"
+if [ -z "$feature_dir" ] || { [ "$fd_must_exist" = "true" ] && [ ! -d "$feature_dir" ]; }; then
+  echo "feature-dir does not exist: $(display_rel "$feature_dir")" >&2
+  exit 1
+fi
+
+# Flow record written before the worktree exists (rulings batch 11): once `isolate` is done, a normal-mode call moves
+# the untracked record from the main checkout into `worktree_path`, at the same repo-relative path, and says so in its
+# WHY. A relative path that is missing here is looked up in the main checkout (the caller already works in the worktree).
+flow_record_move_note=""
+flow_record_move() {
+  local src="$flow_record_file" main facts wt src_top wt_top src_common wt_common rel dest
+  command -v git > /dev/null 2>&1 || return 0
+  if [ ! -f "$src" ]; then
+    case "$src" in /*) return 0 ;; esac
+    main=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+    case "$main" in */.git) main="${main%/.git}" ;; *) return 0 ;; esac
+    if [ ! -f "$main/$src" ]; then
+      # A call from the main checkout after the record moved: use the one worktree that holds the same path.
+      [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$main" ] || return 0
+      local line held=()
+      while IFS= read -r line; do
+        case "$line" in "worktree "*) line="${line#worktree }"; [ ! -f "$line/$src" ] || held+=("$line/$src") ;; esac
+      done < <(git worktree list --porcelain 2>/dev/null)
+      [ "${#held[@]}" -eq 1 ] || return 0
+      flow_record_file="${held[0]}"
+      flow_record_move_note="flow record found in a worktree at $flow_record_file: use that copy"
+      return 0
+    fi
+    src="$main/$src"
+  fi
+  facts=$(awk '
+    function trim(v) { gsub(/^[ \t]+|[ \t\r]+$/, "", v); return v }
+    { sub(/\r$/, "") }
+    /^---[ \t]*$/ { fm++; next }
+    fm == 1 && /^(isolation|worktree_path):/ {
+      k = $0; sub(/:.*/, "", k); v = $0; sub(/^[^:]*:/, "", v); sub(/[ \t]+#.*$/, "", v)
+      v = trim(v); gsub(/^["\047]|["\047]$/, "", v); val[k] = v; next
+    }
+    fm >= 2 && /^\|/ { split($0, c, "|"); if (trim(c[2]) == "isolate" && trim(c[3]) == "done") done = 1 }
+    END { if (done && val["isolation"] == "worktree") print val["worktree_path"] }' "$src")
+  wt=$(flow_worktree_path "$(dirname "$src")" "$facts")
+  [ -n "$wt" ] && [ -d "$wt" ] || return 0
+  src_top=$(git -C "$(dirname "$src")" rev-parse --show-toplevel 2>/dev/null) || return 0
+  wt_top=$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null) || return 0
+  [ "$src_top" != "$wt_top" ] || return 0
+  src_common=$(git -C "$src_top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  wt_common=$(git -C "$wt_top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  # Only out of the main checkout, and only between checkouts of one repository.
+  [ "$src_common" = "$wt_common" ] && [ "$src_common" = "$src_top/.git" ] || return 0
+  rel="$(cd "$(dirname "$src")" && pwd -P)/$(basename "$src")"
+  rel="${rel#"$src_top"/}"
+  dest="$wt_top/$rel"
+  flow_record_file="$src"
+  if git -C "$src_top" ls-files --error-unmatch -- "$rel" > /dev/null 2>&1; then
+    flow_record_move_note="flow record not moved: it is tracked in the main checkout"
+  elif [ -e "$dest" ]; then
+    flow_record_move_note="flow record not moved: the worktree already holds $rel"
+  else
+    mkdir -p "$(dirname "$dest")"
+    mv "$src" "$dest"
+    flow_record_file="$dest"
+    flow_record_move_note="flow record moved into the worktree at $rel: use that copy"
+  fi
+}
+[ "$mode" != "normal" ] || flow_record_move
+
+# Validate flow-record-file parent directory exists
+flow_record_parent="$(dirname "$flow_record_file")"
+if [ ! -d "$flow_record_parent" ]; then
+  echo "flow-record parent directory does not exist: $(display_rel "$flow_record_parent")" >&2
+  exit 1
+fi
+
+# Validate flow-record-file exists
+if [ ! -f "$flow_record_file" ]; then
+  echo "flow-record file does not exist: $(display_rel "$flow_record_file")" >&2
+  exit 1
+fi
+
+# Read flow record file
+flow_record_content=$(cat "$flow_record_file")
+
+# ============================================================
+# Task 11 (T016/T020): Unreadable Flow Record Detection (FR-054) — applies
+# in every mode, since the record is read first. A record whose
+# frontmatter is not valid YAML, is missing a required field, or has an
+# out-of-enum status is never silently treated as an ordinary readable
+# record (contracts/flow-record-schema.md, "Parse-failure contract").
+# ============================================================
+malformed_row_report=""
+
+# Every final stdout line routes through this so the malformed-row report
+# (controller ruling, Task 11 addendum), if any, is appended to the WHY of
+# whichever line flow-next ends up printing.
+flow_next_line() {
+  local line="$1" say="${2:-}"
+  if [ -n "$malformed_row_report" ]; then
+    line="${line}; malformed row: ${malformed_row_report}"
+  fi
+  if [ -n "$flow_record_move_note" ]; then
+    line="${line}; ${flow_record_move_note}"
+  fi
+  # Optional model-guidance text folded in as the FINAL segment (r27-high-09): stdout stays a single line.
+  if [ -n "$say" ]; then
+    line="${line} | SAY ${say}"
+  fi
+  printf '%s\n' "$line"
+}
+
+# Model guidance as an inline warning (0.6.3, operator-directed autonomy; was a guidance ASK, r27-high-09 / D-r33-7): a due guidance rides the
+# NEXT line as ` | SAY <text> | THEN append ...`. The skill shows the SAY text to the operator and continues; it never stops for it.
+# $1 guidance text, $2 the WHY text (without "WHY "), $3 the stage row whose Note records `model-guidance: shown`. One line, exit 0,
+# until that Note carries `model-guidance: shown`; then the next call prints the plain NEXT line (existing suppression, unchanged).
+flow_next_say() {
+  local line="NEXT $3 | WHY $2"
+  if [ -n "$malformed_row_report" ]; then
+    line="${line}; malformed row: ${malformed_row_report}"
+  fi
+  if [ -n "$flow_record_move_note" ]; then
+    line="${line}; ${flow_record_move_note}"
+  fi
+  printf '%s\n' "${line} | SAY $1 | THEN append \`model-guidance: shown\` to the $3 row Note"
+}
+
+# Shared frontmatter value reader (review round 2, controller-confirmed
+# Important finding): every frontmatter field read (the six required
+# fields, go_back_*, sdd_plan_path) goes through this one function, so none
+# of them re-implements ad hoc comment/quote handling. Reads <field>'s
+# value out of <content>, strips a trailing ' # comment' only when the '#'
+# is outside quotes, then strips exactly one pair of surrounding double or
+# single quotes (so status: "active" reads as active, and status:
+# "active #2" reads as active #2 rather than being truncated at the
+# quoted '#').
+flow_record_read_field() {
+  local content="$1" field="$2"
+  # A here-string, not a pipe: this awk exits at the first match, which would kill a piping writer (141 under pipefail).
+  awk -v f="$field" -v dq='"' -v sq="'" '
+    function strip_value(val,    n, i, c, nxt, in_quote, out, first, last) {
+      n = length(val)
+      in_quote = 0
+      out = ""
+      for (i = 1; i <= n; i++) {
+        c = substr(val, i, 1)
+        if (c == dq) { in_quote = (in_quote ? 0 : 1); out = out c; continue }
+        if (!in_quote && c == " " && i < n) {
+          nxt = substr(val, i + 1, 1)
+          if (nxt == "#") break
+        }
+        out = out c
+      }
+      sub(/[ \t]+$/, "", out)
+      if (length(out) >= 2) {
+        first = substr(out, 1, 1)
+        last = substr(out, length(out), 1)
+        if ((first == dq && last == dq) || (first == sq && last == sq)) {
+          out = substr(out, 2, length(out) - 2)
+        }
+      }
+      return out
+    }
+    BEGIN { patt = "^" f ":" }
+    !seen && $0 ~ patt {
+      seen = 1
+      rest = substr($0, length(f) + 2)
+      sub(/^ /, "", rest)
+      print strip_value(rest)
+    }
+  ' <<<"$content"
+}
+
+fr054_frontmatter=$(awk '
+  /^---$/ { n++; next }
+  n==1 { print }
+' <<<"$flow_record_content")
+
+fr054_unreadable_reason=""
+
+# Strict frontmatter grammar (review round 1, controller ruling): the flat
+# grammar contracts/flow-record-schema.md's frontmatter actually uses —
+# opening '---' and a required closing '---'; each non-blank line is a '#'
+# comment or 'key: value' (key [A-Za-z_][A-Za-z0-9_]*); value quotes
+# balanced; a value starting '[' or '{' must close on the same line; no
+# second unquoted ': ' inside a value; no duplicate keys; a trailing
+# ' # comment' is allowed. Anything else is "not valid YAML" per the
+# schema's Parse-failure contract. No PyYAML — this replaces the earlier
+# quote-parity heuristic, which missed an unclosed flow sequence, a
+# duplicate colon, and a missing terminator (all three silently proceeded
+# as readable).
+fr054_grammar_result=$(printf '%s\n' "$flow_record_content" | awk '
+  function check_value(val,    n, i, c, nxt, in_quote, quote_count, first_nonspace, bracket, bracket_close, found_close) {
+    n = length(val)
+    in_quote = 0
+    quote_count = 0
+    bracket = ""
+    bracket_close = ""
+    found_close = 0
+    first_nonspace = 0
+    for (i = 1; i <= n; i++) {
+      c = substr(val, i, 1)
+      if (c == "\"") {
+        quote_count++
+        in_quote = (in_quote ? 0 : 1)
+        continue
+      }
+      if (in_quote) continue
+      if (first_nonspace == 0 && c != " ") {
+        first_nonspace = i
+        if (c == "[") { bracket = "["; bracket_close = "]" }
+        else if (c == "{") { bracket = "{"; bracket_close = "}" }
+      }
+      if (bracket != "" && c == bracket_close) found_close = 1
+      if (c == " " && i < n) {
+        nxt = substr(val, i + 1, 1)
+        if (nxt == "#") break
+      }
+      if (c == ":" && i < n) {
+        nxt = substr(val, i + 1, 1)
+        if (nxt == " ") return "second unquoted colon in value"
+      }
+    }
+    if (quote_count % 2 != 0) return "unbalanced quote"
+    if (bracket != "" && found_close == 0) return (bracket == "[" ? "unclosed flow sequence" : "unclosed flow mapping")
+    return ""
+  }
+  BEGIN { state = 0; problem = ""; problem_line = 0 }
+  {
+    if (problem != "") next
+    if (state == 0) {
+      if ($0 == "---") { state = 1; next }
+      problem = "missing opening ---"; problem_line = NR; next
+    }
+    if (state == 1) {
+      if ($0 == "---") { state = 2; next }
+      if ($0 ~ /^[[:space:]]*$/) next
+      if ($0 ~ /^[[:space:]]*#/) next
+      if ($0 !~ /^[A-Za-z_][A-Za-z0-9_]*:/) {
+        problem = "line is not a comment or key: value"; problem_line = NR; next
+      }
+      key = $0
+      sub(/:.*$/, "", key)
+      if (key in seen) {
+        problem = "duplicate key " key; problem_line = NR; next
+      }
+      seen[key] = 1
+      rest = substr($0, length(key) + 2)
+      sub(/^ /, "", rest)
+      p = check_value(rest)
+      if (p != "") { problem = p; problem_line = NR; next }
+      next
+    }
+  }
+  END {
+    if (problem == "" && state == 1) { problem = "missing closing ---"; problem_line = NR }
+    if (problem == "" && state == 0) { problem = "missing opening ---"; problem_line = 0 }
+    if (problem == "") { print "0\tOK" } else { printf "%d\t%s\n", problem_line, problem }
+  }
+')
+fr054_gram_line="${fr054_grammar_result%%$'\t'*}"
+fr054_gram_problem="${fr054_grammar_result#*$'\t'}"
+if [ "$fr054_gram_problem" != "OK" ]; then
+  fr054_unreadable_reason="invalid YAML frontmatter, line $fr054_gram_line: $fr054_gram_problem"
+fi
+
+if [ -z "$fr054_unreadable_reason" ]; then
+  for fr054_field in status flow isolation feature_dir started updated; do
+    fr054_val=$(flow_record_read_field "$fr054_frontmatter" "$fr054_field")
+    fr054_val=$(echo "$fr054_val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    if [ -z "$fr054_val" ]; then
+      fr054_unreadable_reason="missing required field: $fr054_field"
+      break
+    fi
+  done
+fi
+
+if [ -z "$fr054_unreadable_reason" ]; then
+  fr054_status=$(flow_record_read_field "$fr054_frontmatter" "status")
+  fr054_status=$(echo "$fr054_status" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  case "$fr054_status" in
+    active|complete|abandoned) : ;;
+    *) fr054_unreadable_reason="status '$fr054_status' is not one of active/complete/abandoned" ;;
+  esac
+fi
+
+if [ -n "$fr054_unreadable_reason" ]; then
+  echo "ASK flow record unreadable: start fresh | pick another record | stop? | WHY $(display_rel "$flow_record_file"): $fr054_unreadable_reason"
+  exit 0
+fi
+
+# Parse the Stage Table to find:
+# - last 'done' stage
+# - next stage: the first row, in table order, whose status is pending, running or stopped
+#   (resume continues from the first stage that is neither done nor skipped, spec.md)
+last_done_stage=""
+next_stage=""
+next_status=""
+# bridge_done: the bridge row is 'done', wherever it sits in the table. The Sliceability and
+# Coverage Gate keys on this, not on which row happens to be the LAST done one, so a done row
+# after build (checklist, reconcile, ...) cannot skip the gate (flow-next-C3).
+bridge_done=""
+
+# Task 21 (T094-T097): model-guidance: lines (FR-067, FR-068). Reused by
+# the same single pass over the Stage Table below (no second scan):
+# - mg_stage_note maps every validly-parsed row's Stage name to its Note,
+#   used later to check the round-26 "model-guidance: shown" suppression
+#   convention for whichever row(s) matter (contracts/flow-record-schema.md).
+# - design_target is the first of the five design stages (brainstorm,
+#   specify, clarify, plan, writing-plans), in Stage Table row order, that
+#   is present and neither 'done' nor 'skipped' (Design-Point Model
+#   Guidance, FR-067).
+declare -A mg_stage_note=()
+declare -A mg_stage_artifact=()
+design_target=""
+
+# Extract lines from the Stage Table (between header and end)
+stage_table=$(echo "$flow_record_content" | awk '
+  /^\| Stage \| Status/ { in_table=1; next }
+  function flush() { if (held != "") print held; held = "" }
+  # A row that is no stage row and is followed by a separator is the header of a later table. Only that or a heading ends
+  # the Stage Table; any other line is ignored.
+  in_table && /^\|[-:| \t]*$/ { if (held != "" && held !~ /^\|[^|]*\|[ \t]*(pending|running|done|skipped|stopped)[ \t]*\|/) { held = ""; in_table = 0 } else flush(); next }
+  { flush() }
+  in_table && /^\|/ { held = $0; next }
+  in_table && /^#/ { in_table = 0 }
+  END { flush() }
+' || true)
+
+# Stage Table presence (flow-next-C6): normal mode needs the canonical header. A missing
+# Stage Table, or a column-aligned one, is an error, never read as "no pending stage".
+# Scoped to normal mode: --plan-check and --measure-rerun keep their own behaviour
+# (contracts/flow-next-cli.md).
+if [ "$mode" = "normal" ] && ! echo "$flow_record_content" | awk '/^\| Stage \| Status/ { found=1 } END { exit !found }'; then
+  echo "flow-next: no Stage Table with header '| Stage | Status | Note | Artifact |' in $(display_rel "$flow_record_file") (a missing or column-aligned header is an error)" >&2
+  exit 1
+fi
+
+# Parse to find last done and first pending
+if [ -n "$stage_table" ]; then
+  # Process each row
+  while IFS='|' read -r sep stage status note artifact sep; do
+    # Trim whitespace
+    stage=$(echo "$stage" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    status=$(echo "$status" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    note=$(echo "$note" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+    # Skip empty stages (separator rows will have empty stage)
+    if [ -z "$stage" ]; then
+      continue
+    fi
+
+    # Malformed body row (schema "Parse-failure contract"): a bad Status
+    # value, or a skipped row with an empty Note, is a narrower failure than
+    # a whole-record parse failure. Exclude the row from pending/done
+    # evaluation and report it (the first one found) rather than emitting
+    # the FR-054 whole-record ASK (controller ruling, Task 11 addendum).
+    case "$status" in
+      pending|running|done|skipped|stopped) : ;;
+      *)
+        if [ -z "$malformed_row_report" ]; then
+          malformed_row_report="$stage: invalid Status '$status'"
+        fi
+        continue
+        ;;
+    esac
+    if [ "$status" = "skipped" ] && [ -z "$note" ]; then
+      if [ -z "$malformed_row_report" ]; then
+        malformed_row_report="$stage: skipped row missing required Note"
+      fi
+      continue
+    fi
+
+    # Task 21: record this row's Note (for the model-guidance: shown
+    # suppression check) and, the first time we see one of the five design
+    # stages that is neither done nor skipped, record it as design_target.
+    mg_stage_note["$stage"]="$note"
+    mg_stage_artifact["$stage"]=$(echo "$artifact" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    if [ -z "$design_target" ]; then
+      case "$stage" in
+        brainstorm|specify|clarify|plan|writing-plans)
+          if [ "$status" != "done" ] && [ "$status" != "skipped" ]; then
+            design_target="$stage"
+          fi
+          ;;
+      esac
+    fi
+
+    # Track last done stage
+    if [ "$status" = "done" ]; then
+      last_done_stage="$stage"
+      if [ "$stage" = "bridge" ]; then
+        bridge_done=1
+      fi
+    fi
+
+    # Track the next stage: the first unfinished row in table order (pending, running or
+    # stopped). A stalled row is the next stage only when it is that first unfinished row.
+    if [ -z "$next_stage" ] && { [ "$status" = "pending" ] || [ "$status" = "running" ] || [ "$status" = "stopped" ]; }; then
+      next_stage="$stage"
+      next_status="$status"
+    fi
+  done <<< "$stage_table"
+fi
+
+# ============================================================
+# Task 21 (T094-T097): model-guidance text (FR-067, FR-068; contracts/flow-next-cli.md "Output — model-guidance: lines").
+# Exact text fixed by that contract. Since r27-high-09 (operator-approved, D-r33-4) it is carried as a final
+# ` | SAY <text>` segment of the S1 ASK (flow_next_line's second argument) or, on a NEXT line, as an inline SAY
+# on the NEXT line (flow_next_say) until recorded shown (0.6.3); never as a second line,
+# and never in --measure-rerun or --plan-check mode, which have their own output shapes.
+# ============================================================
+readonly MG_DESIGN_LINE="model-guidance: recommend switching this session to /model opus for solution design and planning; stays in effect until the build handoff (Opus Guidance In Delivered Flow Only, D56)"
+readonly MG_BUILD_LINE="model-guidance: switch this session to a cheaper model (e.g. /model sonnet); SDD dispatches each plan task through the plan's supespec routing preamble (resolve-route), and picks the most capable model for its final review, unless your project caps dispatch tiers"
+# The same line when the bridge row is not done (the Superpowers Only flow has no bridge, so its plan carries no Tier lines
+# and no routing preamble): it names SDD's own Model Selection instead (Task 61, M1).
+readonly MG_BUILD_LINE_SDD_NATIVE="model-guidance: switch this session to a cheaper model (e.g. /model sonnet); SDD chooses each task's model by its own Model Selection guidance and picks the most capable model for its final review, unless your project caps dispatch tiers"
+
+# True (exit 0) when NOTE contains the round-26 "model-guidance: shown"
+# suppression marker (contracts/flow-record-schema.md, Note conventions).
+mg_note_shown() {
+  case "$1" in
+    *"model-guidance: shown"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Design-point suppression (FR-067, round-26 remediation, third-reviewer
+# finding Q13): scan EVERY one of the five design stages present in this
+# run's Stage Table -- not only design_target -- so a design stage shown
+# and then skipped still suppresses a later design stage's emission.
+mg_design_suppressed() {
+  local mg_ds
+  for mg_ds in brainstorm specify clarify plan writing-plans; do
+    if mg_note_shown "${mg_stage_note[$mg_ds]:-}"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Build-point suppression (FR-068): the 'build' row's own Note only.
+mg_build_suppressed() {
+  mg_note_shown "${mg_stage_note[build]:-}"
+}
+
+# ============================================================
+# 0.7.0 Task 2: `auto-decision:` Note token, once-only guard and stop registry (reference/autonomy.md).
+# A removed stop proceeds with a default and logs it as a Note token on the row the decision belongs to:
+#   auto-decision: <stop id> = <choice> (<reason>)
+# The body has no `; ` (the record joins Note tokens with it), no `|` and no newline. The guard is keyed on the pair
+# (stop id, record row) and reads the row's Note from the flow record on disk, so two invocations see the same state:
+# the first occurrence prints NEXT with the token (SAY = the inline line, THEN append = the token to record); a second
+# occurrence for the same pair prints the stop's ASK. Only a stop in the registry table of reference/autonomy.md, with
+# a class, may be decided this way; the flow-next suite lints every ASK prefix against that table.
+# ============================================================
+ad_script_path="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+ad_registry_file="$(dirname "$ad_script_path")/../../../reference/autonomy.md"
+
+# Class of a registered stop id (empty when the id is absent from the registry table or the row has no class).
+ad_stop_class() {
+  awk -F'|' -v id="$1" '
+    /^## Stop registry/ { f = 1; next }
+    /^## / { f = 0 }
+    f && /^\|/ {
+      a = $2; gsub(/^[ \t]+|[ \t]+$/, "", a)
+      if (a == id) { c = $3; gsub(/^[ \t]+|[ \t]+$/, "", c); print c; exit }
+    }' "$ad_registry_file"
+}
+
+# True (exit 0) when stop $1 may be decided by a default or a retry: its class is decision or halt AND its Replacement cell in
+# the registry starts `Task <n>: default` or `Task <n>: retry once`. A stop of class approval or context, one marked `stays`, and
+# any other Replacement is never auto-decided (an approval is the operator's, whatever a controller proposes).
+ad_stop_removable() {
+  case "$(ad_stop_class "$1" 2>/dev/null)" in decision|halt) : ;; *) return 1 ;; esac
+  awk -F'|' -v id="$1" '
+    /^## Stop registry/ { f = 1; next }
+    /^## / { f = 0 }
+    f && /^\|/ {
+      a = $2; gsub(/^[ \t]+|[ \t]+$/, "", a)
+      if (a == id) { r = $6; gsub(/^[ \t]+|[ \t]+$/, "", r); ok = (r ~ /^Task [0-9]+: (default|retry once)/); exit }
+    }
+    END { exit !ok }' "$ad_registry_file"
+}
+
+# The one choice the registry gives a removable stop: `{choice: <text>}` in its Replacement cell (`<row>`: the row it starts at;
+# a trailing `*`: any choice that begins with the text before it). Prints the text; empty when the stop has none.
+ad_stop_choice() {
+  awk -F'|' -v id="$1" '
+    /^## Stop registry/ { f = 1; next }
+    /^## / { f = 0 }
+    f && /^\|/ {
+      a = $2; gsub(/^[ \t]+|[ \t]+$/, "", a)
+      if (a == id && match($6, /\{choice: [^}]*\}/)) { print substr($6, RSTART + 9, RLENGTH - 10); exit }
+    }' "$ad_registry_file"
+}
+# The one record row a stop starts at: `{row: <stage>}` in its Replacement cell. Prints the stage; empty when the stop has no pin.
+ad_stop_row() {
+  awk -F'|' -v id="$1" '
+    /^## Stop registry/ { f = 1; next }
+    /^## / { f = 0 }
+    f && /^\|/ {
+      a = $2; gsub(/^[ \t]+|[ \t]+$/, "", a)
+      if (a == id && match($6, /\{row: [^}]*\}/)) { print substr($6, RSTART + 6, RLENGTH - 7); exit }
+    }' "$ad_registry_file"
+}
+# True (exit 0) when choice $3 is the registered one of stop $1 (row $2 for `<row>`): a default or a retry is only that choice.
+ad_choice_ok() {
+  local want; want=$(ad_stop_choice "$1")
+  case "$want" in
+    "") return 1 ;;
+    "<row>") [ "$3" = "$2" ] ;;
+    *"*") [[ "$3" == "${want%\*}"* ]] ;;
+    *) [ "$3" = "$want" ] ;;
+  esac
+}
+
+# True (exit 0) when NOTE carries a token for stop $2: `auto-decision: <stop> = ...` among its `; `-joined tokens.
+ad_note_has_token() {
+  local note="$1" stop="$2" part
+  while IFS= read -r part; do
+    part="${part#"${part%%[![:space:]]*}"}"
+    case "$part" in
+      "auto-decision: $stop = "*) return 0 ;;
+    esac
+  done < <(printf '%s\n' "$note" | sed 's/; /\n/g')
+  return 1
+}
+
+# 0.11.0 (branch review F9): the ask to commit the one automatic analyze fix, printed (return 0) when the analyze row carries the
+# critical-analyze token and the feature directory has an uncommitted change; return 1 otherwise (also when it is not a git work tree).
+ad_commit_fix_ask() {
+  local row="$1" porc shown
+  ad_note_has_token "${mg_stage_note[$row]:-}" critical-analyze || return 1
+  porc=$(git -C "$feature_dir" status --porcelain -- . 2>/dev/null) && [ -n "$porc" ] || return 1
+  # The feature directory as a path in its own repository: the --auto-decision path sets no repo_root, and display_rel alone
+  # printed nothing for an absolute feature dir with a trailing slash outside $PWD.
+  shown=$(git -C "$feature_dir" rev-parse --show-prefix 2>/dev/null) && shown="${shown%/}" && [ -n "$shown" ] || shown=$(display_rel "$feature_dir")
+  flow_next_line "ASK commit the fix first | commit the owning stage's output, then run analyze again | stop? | WHY critical-analyze on the $row row already carries its auto-decision token and $shown has uncommitted changes; the fix is committed on its own before analyze measures it again, so it is diffable"
+}
+
+# Reversal hint of a Group 2 retry (0.7.0 Task 4): the inline line says how to undo the retry. Empty for every other
+# stop, so a Group 1 line keeps its shape. No `; `, `|` or backtick (it rides the WHY segment).
+ad_reverse_hint() {
+  case "$1" in
+    open-tasks) printf '%s' "say stop or leave open with reason and the re-run is skipped" ;;
+    gate-failed) printf '%s' "say edit plan or stop and the bridge re-run is skipped" ;;
+    critical-analyze) printf '%s' "say proceed with reason or stop, and git revert the fix commit" ;;
+  esac
+}
+
+# flow_next_auto_decision <stop id> <row> <choice> <reason> <ask-line> [<next-stage>]
+# First occurrence for (stop id, row): one NEXT line carrying the token. Later occurrence: <ask-line> through flow_next_line.
+flow_next_auto_decision() {
+  local stop="$1" row="$2" choice="$3" reason="$4" ask_line="$5" next_target="${6:-$2}"
+  local token="auto-decision: $stop = $choice ($reason)" line
+  if ad_note_has_token "${mg_stage_note[$row]:-}" "$stop"; then
+    flow_next_line "$ask_line"
+    return 0
+  fi
+  line="NEXT $next_target | WHY $stop proceeds with $choice"
+  if [ -n "$(ad_reverse_hint "$stop")" ]; then
+    line="${line} (reverse: $(ad_reverse_hint "$stop"))"
+  fi
+  if [ -n "$malformed_row_report" ]; then
+    line="${line}; malformed row: ${malformed_row_report}"
+  fi
+  if [ -n "$flow_record_move_note" ]; then
+    line="${line}; ${flow_record_move_note}"
+  fi
+  printf '%s\n' "${line} | SAY ${token} | THEN append \`${token}\` to the ${row} row Note"
+}
+
+# True (exit 0) when a default may be taken now: <stop id> is registered with a class, <row> is a valid row of the
+# record that does not yet carry the stop's token, the record has no malformed row, and the token body is safe
+# (non-blank fields, no `; `, `|`, backtick or newline). Anything else is a fail-closed ASK (0.7.0 Task 3): the
+# registry unreadable, a row with no Note to carry the token, a damaged row, a body that would split the token.
+# $1 stop id, $2 row, $3 choice, $4 reason.
+ad_default_allowed() {
+  local field
+  [ -z "$malformed_row_report" ] || return 1
+  [ -n "${mg_stage_note[$2]+x}" ] || return 1
+  # A stage name that appears on more than one row is damage: the row to log on is ambiguous (last row wins above).
+  [ "$(printf '%s\n' "$stage_table" | awk -F'|' -v r="$2" '{ s = $2; gsub(/^[ \t]+|[ \t]+$/, "", s); if (s == r) n++ } END { print n + 0 }')" = 1 ] || return 1
+  ad_stop_removable "$1" || return 1
+  for field in "$1" "$2" "$3" "$4"; do
+    [ -n "${field//[[:space:]]/}" ] || return 1
+    case "$field" in
+      *"; "*|*"|"*|*'`'*|*$'\n'*) return 1 ;;
+    esac
+  done
+  case "$3 (" in *"; "*) return 1 ;; esac
+  ad_note_has_token "${mg_stage_note[$2]}" "$1" && return 1
+  return 0
+}
+
+# flow_next_default_or_ask <stop id> <row> <choice> <reason> <ask-line> [<next-stage>]
+# Group 1 stops (start point, go-back re-run set, late plan baseline): proceed with the logged default through
+# flow_next_auto_decision when ad_default_allowed says so, else print <ask-line>. Never a default on a damaged record.
+flow_next_default_or_ask() {
+  if ad_default_allowed "$1" "$2" "$3" "$4"; then
+    flow_next_auto_decision "$@"
+  else
+    flow_next_line "$5"
+  fi
+}
+
+# 0.7.0 Task 4 (#17): the open-tasks retry is one more build round of spend. `[approvals] budget_usd` in the orchkit config
+# (the file ORCHKIT_CONFIG names if set, else .supespec/orchkit.toml, else legacy .orchkit.toml in the project root) never
+# makes it ask (operator, 2026-12-22: no dollar total asks); a set budget is only noted in the logged reason.
+# Prints `set <file>` when a config mentions budget_usd on a non-comment line, else nothing that matters.
+ad_budget_file_state() {
+  if [ ! -f "$1" ] || [ ! -r "$1" ]; then printf 'unreadable %s' "$1"; return; fi
+  if awk '/^[ \t]*#/ { next } /budget_usd/ { f = 1 } END { exit !f }' "$1"; then printf 'set %s' "$1"; else printf 'none'; fi
+}
+ad_budget_state() { ad_config_walk ad_budget_file_state "$PWD" "$feature_dir"; }
+
+if [ "$mode" = "auto-decision" ]; then
+  ad_reject() { echo "flow-next --auto-decision: $1" >&2; exit 2; }
+  if [ ! -f "$ad_registry_file" ]; then
+    echo "flow-next --auto-decision: stop registry not found: reference/autonomy.md" >&2
+    exit 1
+  fi
+  if [ ! -r "$ad_registry_file" ]; then
+    echo "flow-next --auto-decision: stop registry unreadable: reference/autonomy.md" >&2
+    exit 1
+  fi
+  for ad_field in "$ad_stop" "$ad_row" "$ad_choice" "$ad_reason"; do
+    [ -n "${ad_field//[[:space:]]/}" ] || ad_reject "stop id, row, choice and reason must all be non-blank"
+    case "$ad_field" in
+      *"; "*|*"|"*|*'`'*|*$'\n'*) ad_reject "the token body must not contain '; ', '|', a backtick or a newline: $ad_field" ;;
+    esac
+  done
+  case "$ad_choice (" in
+    *"; "*) ad_reject "the choice must not end in ';' (the token would contain '; '): $ad_choice" ;;
+  esac
+  case "$(ad_stop_class "$ad_stop")" in
+    context|decision|approval|halt) : ;;
+    *) ad_reject "stop id '$ad_stop' is not registered with a class in reference/autonomy.md" ;;
+  esac
+  # Fail closed (wave A, F3): an approval or context stop, or one the registry does not mark removable, is never decided here.
+  if ! ad_stop_removable "$ad_stop"; then
+    echo "flow-next --auto-decision: stop id '$ad_stop' is class $(ad_stop_class "$ad_stop") and is never auto-decided (only a decision or halt stop whose registry Replacement is a default or a retry is)" >&2
+    exit 1
+  fi
+  [ -n "${mg_stage_note[$ad_row]+x}" ] || ad_reject "row '$ad_row' is not a valid row of the flow record"
+  # Fail closed (0.8.0 Task 5, R2a): a stop with a registered row pin is decided on that row only, so its choice text on another row
+  # neither proceeds nor resets the once-only guard (which is keyed on the stop and the row).
+  ad_pin=$(ad_stop_row "$ad_stop")
+  if [ -n "$ad_pin" ] && [ "$ad_row" != "$ad_pin" ]; then
+    echo "flow-next --auto-decision: stop '$ad_stop' is decided on the '$ad_pin' row only, not '$ad_row' (reference/autonomy.md); anything else is the operator's to decide" >&2
+    exit 1
+  fi
+  # Fail closed (last fix round, R2): only the default or retry choice the registry gives the stop; no choice proceeds past it.
+  if ! ad_choice_ok "$ad_stop" "$ad_row" "$ad_choice"; then
+    echo "flow-next --auto-decision: choice '$ad_choice' is not the registered default or retry of stop '$ad_stop' (accepted: $(ad_stop_choice "$ad_stop" | sed "s/^<row>\$/the row it starts at, $ad_row/"); anything else is the operator's to decide)" >&2
+    exit 1
+  fi
+  # Fail closed (0.7.0 Task 3): a malformed or duplicate row anywhere in the record, never a token.
+  if ! ad_default_allowed "$ad_stop" "$ad_row" "$ad_choice" "$ad_reason" && ! ad_note_has_token "${mg_stage_note[$ad_row]}" "$ad_stop"; then
+    flow_next_line "ASK auto-decision refused on a damaged record: propose the choice and ask | change the choice | stop? | WHY $ad_stop on the $ad_row row: the record has a malformed or duplicate row"
+    exit 0
+  fi
+  ad_repeat_ask="ASK auto-decision already taken for this stop and row: apply the choice again | change the choice | stop? | WHY $ad_stop on the $ad_row row already carries its auto-decision token"
+  if [ "$ad_stop" = "critical-analyze" ]; then
+    # Never auto-proceeds past a CRITICAL finding: its second occurrence is its own question, and "proceed" is the operator's.
+    ad_repeat_ask="ASK CRITICAL analyze finding remains after the one automatic fix: fix it another way | proceed with reason | stop? | WHY critical-analyze on the $ad_row row already carries its auto-decision token"
+    # 0.11.0 Task 6 (analyze auto-fix commit): on the re-run (the token is already on the row) the one automatic fix must be committed so
+    # it is diffable: an uncommitted change under the feature directory asks to commit it first. Not a git work tree: no check.
+    if ad_commit_fix_ask "$ad_row"; then
+      exit 0
+    fi
+  fi
+  flow_next_auto_decision "$ad_stop" "$ad_row" "$ad_choice" "$ad_reason" "$ad_repeat_ask"
+  exit 0
+fi
+
+# ============================================================
+# --measure-rerun mode: Change Size Classification (FR-055) and
+# Re-Run Recommendation Rule Table (FR-056)
+# (research/round25-conditional-flows/20-rerun-recommender-v3.md §1.1, §1.2, §4.1, §4.2;
+#  design docs/superpowers/specs/2026-09-24-supespec-flow-design.md §14.4.1-14.4.3, §14.4.6;
+#  operator decision D-r27-11)
+# ============================================================
+if [ "$mode" = "measure-rerun" ]; then
+  # Stage -> status lookup from the already-parsed Stage Table. Unlike the
+  # done/pending loop above, this map does not itself validate/exclude a
+  # malformed row (bad Status, or skipped+empty Note) — it is only
+  # correct-by-construction because every consumer below checks strict
+  # equality against "done", which a malformed status string can never
+  # match. A future consumer checking anything other than == "done" would
+  # need its own exclusion.
+  declare -A mr_stage_status=()
+  if [ -n "$stage_table" ]; then
+    while IFS='|' read -r mr_sep mr_stg mr_sts mr_note mr_art mr_sep2; do
+      mr_stg=$(echo "$mr_stg" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      mr_sts=$(echo "$mr_sts" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      [ -z "$mr_stg" ] && continue
+      mr_stage_status["$mr_stg"]="$mr_sts"
+    done <<< "$stage_table"
+  fi
+
+  # Parse go_back_* frontmatter fields
+  go_back_target=$(flow_record_read_field "$fr054_frontmatter" "go_back_target") || go_back_target=""
+  go_back_from=$(flow_record_read_field "$fr054_frontmatter" "go_back_from") || go_back_from=""
+  go_back_prior_blob=$(flow_record_read_field "$fr054_frontmatter" "go_back_prior_blob") || go_back_prior_blob=""
+  go_back_target=$(echo "$go_back_target" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  go_back_from=$(echo "$go_back_from" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  go_back_prior_blob=$(echo "$go_back_prior_blob" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+  # 0.7.0 Task 3, the operator's one exception (stated once, here): a go-back whose TARGET is `tasks`, or whose
+  # recommended set includes `tasks`, once the build has started (a build, implement or executing-plans row running,
+  # done or stopped), is still ASKED, whichever variant is reached (measured set, could not measure, unrecognized
+  # target, repository root unresolved): re-running tasks restarts the build (FR-057). Every default of this mode goes
+  # through mr_default_or_ask, so the exception holds at all four sites.
+  mr_build_reached="false"
+  for mr_tok in build implement executing-plans; do
+    case "${mr_stage_status[$mr_tok]:-}" in running|done|stopped) mr_build_reached="true" ;; esac # RC-MUTATION-POINT: build-reached
+  done
+  mr_tasks_scope="false"
+  [ "$go_back_target" = "tasks" ] && mr_tasks_scope="true" # RC-MUTATION-POINT: tasks-target
+  mr_default_or_ask() {
+    if [ "$mr_tasks_scope" = "true" ] && [ "$mr_build_reached" = "true" ]; then # RC-MUTATION-POINT: tasks-after-build
+      flow_next_line "$5"
+    else
+      flow_next_default_or_ask "$@"
+    fi
+  }
+
+  # Count non-empty lines in a variable using wc -l (the grep-with-count-flag
+  # guard test only permits that flag in the gated single-line idiom on a
+  # direct file argument; wc -l avoids the flag entirely).
+  mr_count_lines() {
+    local mr_input="$1"
+    if [ -z "$mr_input" ]; then
+      echo 0
+    else
+      printf '%s\n' "$mr_input" | wc -l | tr -d ' '
+    fi
+  }
+
+  # T020/T021 (Tasks 11/12) own: unreadable-record detection and
+  # sdd_plan_path. go_back_prior_blob's own missing-field case is handled
+  # below (T019, Task 10): a read-time-only HEAD~1 fallback, never a
+  # write-time backfill of a synthetic SHA (contracts/flow-record-schema.md
+  # "Backward compatibility"; spec.md FR-061).
+  if [ -n "$go_back_target" ]; then
+    # Canonicalize feature-dir before any HEAD lookup (flow-next-C5): pwd -P resolves symlinks
+    # and ../ to the physical path, which is the same form git's --show-toplevel reports. A
+    # symlinked or parent-relative feature-dir otherwise yields a path git cannot find at HEAD.
+    mr_feature_abs=$(cd "$feature_dir" 2>/dev/null && pwd -P) || mr_feature_abs="$feature_dir"
+    mr_repo_root=$(cd "$feature_dir" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) || mr_repo_root=""
+    if [ -z "$mr_repo_root" ]; then
+      mr_repo_root="$(cd "$feature_dir/../.." 2>/dev/null && pwd)" || mr_repo_root=""
+    fi
+
+    if [ -n "$mr_repo_root" ]; then
+      # feature_dir relative to repo root (handles absolute test fixture paths and
+      # repo-relative production paths; the canonical form also covers symlinked and ../ paths)
+      case "$mr_feature_abs" in
+        "$mr_repo_root"/*) mr_feature_rel="${mr_feature_abs#"$mr_repo_root"/}" ;;
+        *) mr_feature_rel="$mr_feature_abs" ;;
+      esac
+      mr_feature_rel="${mr_feature_rel%/}"
+
+      # Go-back type inference from go_back_from (operator decision D-r27-11):
+      # analyze -> Type A; bridge -> Type B3; anything else -> Type E.
+      mr_type="E"
+      if [ "$go_back_from" = "analyze" ]; then
+        mr_type="A"
+      elif [ "$go_back_from" = "bridge" ]; then
+        mr_type="B3"
+      fi
+
+      # Stage -> canonical output file, relative to feature-dir except
+      # constitution which is repo-root relative (research §1.1 / §4.1 step 2:
+      # "hardcoded table: stage -> file path")
+      declare -A mr_stage_file=(
+        [constitution]=".specify/memory/constitution.md"
+        [specify]="spec.md"
+        [clarify]="spec.md"
+        [plan]="plan.md"
+        [tasks]="tasks.md"
+      )
+
+      # Conditional Clarify Stage marker (FR-015): clarify is only added to
+      # a recommended set when the current spec.md still has the marker.
+      mr_spec_has_marker="false"
+      mr_spec_path="${feature_dir%/}/spec.md"
+      if [ -f "$mr_spec_path" ] && grep -q '\[NEEDS CLARIFICATION' "$mr_spec_path" 2>/dev/null; then
+        mr_spec_has_marker="true"
+      fi
+
+      if [ "$go_back_target" = "checklist" ]; then
+        # Size-independent (research §1.2 Type A checklist row, 18-N7 fix;
+        # design §14.4.3 B3 checklist row, fixes 22-N5): checklist has no
+        # downstream stages, so no file measurement is taken.
+        if [ "$mr_type" = "A" ]; then
+          flow_next_line "NEXT continue to ${go_back_from:-${next_stage:-finish}} | WHY checklist re-ran; no downstream stages read the checklist file; continue from current position"
+        elif [ "${mr_stage_status[bridge]:-}" = "done" ]; then
+          flow_next_default_or_ask go-back-rerun-set "$go_back_target" "re-run [bridge]" "checklist re-ran, set of 1 stage" \
+            "ASK re-run [bridge] after checklist completed? | WHY checklist re-ran; no downstream stages read the checklist file except bridge, which re-derives the SDD plan" \
+            "re-run [bridge] after checklist completed"
+        else
+          flow_next_line "NEXT continue to ${go_back_from:-${next_stage:-finish}} | WHY checklist re-ran; no downstream stages read the checklist file; continue from current position"
+        fi
+        exit 0
+      fi
+
+      mr_file_rel="${mr_stage_file[$go_back_target]:-}"
+
+      if [ -n "$mr_file_rel" ]; then
+        if [ "$go_back_target" = "constitution" ]; then
+          mr_repo_rel_path=".specify/memory/constitution.md"
+        else
+          mr_repo_rel_path="${mr_feature_rel}/${mr_file_rel}"
+        fi
+
+        # T019 (Task 10): a record written before go_back_prior_blob existed
+        # has no value for it. Fall back to HEAD~1 as the diff baseline,
+        # read-time only — this variable is never written back to the flow
+        # record file (FR-061; schema "Backward compatibility").
+        if [ -z "$go_back_prior_blob" ]; then
+          go_back_prior_blob=$(git -C "$mr_repo_root" rev-parse "HEAD~1:$mr_repo_rel_path" 2>/dev/null) || go_back_prior_blob=""
+          # Fail closed (flow-next-C4): with no recorded baseline and no HEAD~1 blob there is
+          # nothing to diff against. Measuring anyway would fabricate M2=+0/-0.
+          if [ -z "$go_back_prior_blob" ]; then
+            echo "--measure-rerun: baseline missing for $(display_rel "$mr_repo_rel_path"): no go_back_prior_blob in the flow record and no HEAD~1 blob" >&2
+            exit 1
+          fi
+        fi
+
+        # Fail closed (flow-next-C4): a baseline must name a blob in this repository. An object
+        # that is absent, or is not a blob, would diff as empty and fabricate M2=+0/-0.
+        mr_baseline_type=$(git -C "$mr_repo_root" cat-file -t "$go_back_prior_blob" 2>/dev/null) || mr_baseline_type=""
+        if [ "$mr_baseline_type" != "blob" ]; then
+          echo "--measure-rerun: baseline invalid for $(display_rel "$mr_repo_rel_path"): go_back_prior_blob $go_back_prior_blob is not a blob in this repository" >&2
+          exit 1
+        fi
+
+        mr_current_blob=$(git -C "$mr_repo_root" rev-parse "HEAD:$mr_repo_rel_path" 2>/dev/null) || mr_current_blob=""
+
+        if [ -n "$mr_current_blob" ]; then
+          mr_display_file="$mr_repo_rel_path"
+
+          if [ "$go_back_prior_blob" = "$mr_current_blob" ]; then
+            mr_size="none"
+            mr_added=0
+            mr_removed=0
+            mr_m3=0
+            mr_m5=0
+          else
+            mr_numstat=$(git -C "$mr_repo_root" diff --numstat "$go_back_prior_blob" "$mr_current_blob" 2>/dev/null) || mr_numstat=""
+            if [ -z "$mr_numstat" ]; then
+              mr_added=0
+              mr_removed=0
+            else
+              mr_added=$(echo "$mr_numstat" | awk '{print $1}')
+              mr_removed=$(echo "$mr_numstat" | awk '{print $2}')
+            fi
+            mr_m2=$((mr_added + mr_removed))
+
+            # M3: sorted-unique FR/SC/US/T### identifier set delta
+            # (M3 Identifier Regex Corrected, finding I5: the T alternative
+            # has its own independent quantifier, no shared trailing clause)
+            mr_id_regex='(FR|SC|US)-?[0-9]+|T[0-9]{3,}'
+            mr_old_ids=$(git -C "$mr_repo_root" show "$go_back_prior_blob" 2>/dev/null | grep -oE "$mr_id_regex" | sort -u) || mr_old_ids=""
+            mr_new_ids=$(git -C "$mr_repo_root" show "$mr_current_blob" 2>/dev/null | grep -oE "$mr_id_regex" | sort -u) || mr_new_ids=""
+            mr_ids_added=$(comm -13 <(printf '%s\n' "$mr_old_ids") <(printf '%s\n' "$mr_new_ids")) || mr_ids_added=""
+            mr_ids_removed=$(comm -23 <(printf '%s\n' "$mr_old_ids") <(printf '%s\n' "$mr_new_ids")) || mr_ids_removed=""
+            mr_m3=$(($(mr_count_lines "$mr_ids_added") + $(mr_count_lines "$mr_ids_removed")))
+
+            # M5: heading-set delta
+            mr_heading_regex='^#{1,6} '
+            mr_old_headings=$(git -C "$mr_repo_root" show "$go_back_prior_blob" 2>/dev/null | grep -E "$mr_heading_regex" | sort -u) || mr_old_headings=""
+            mr_new_headings=$(git -C "$mr_repo_root" show "$mr_current_blob" 2>/dev/null | grep -E "$mr_heading_regex" | sort -u) || mr_new_headings=""
+            mr_headings_added=$(comm -13 <(printf '%s\n' "$mr_old_headings") <(printf '%s\n' "$mr_new_headings")) || mr_headings_added=""
+            mr_headings_removed=$(comm -23 <(printf '%s\n' "$mr_old_headings") <(printf '%s\n' "$mr_new_headings")) || mr_headings_removed=""
+            mr_m5=$(($(mr_count_lines "$mr_headings_added") + $(mr_count_lines "$mr_headings_removed")))
+
+            # Checkbox-flip exception: every changed line matches \[[ xX]\],
+            # added count = removed count, M3=0, M5=0 -> minor regardless of M2.
+            mr_checkbox_exception="false"
+            if [ "$mr_added" -eq "$mr_removed" ] && [ "$mr_m3" -eq 0 ] && [ "$mr_m5" -eq 0 ] && [ "$mr_added" -gt 0 ]; then
+              mr_changed_lines=$(git -C "$mr_repo_root" diff -U0 "$go_back_prior_blob" "$mr_current_blob" 2>/dev/null | sed -n '/^@@/,$p' | grep -E '^[+-]') || mr_changed_lines=""  # from the first hunk: a removed "--x" line is not a header
+              mr_non_checkbox=$(printf '%s\n' "$mr_changed_lines" | grep -vE '\[[ xX]\]') || mr_non_checkbox=""
+              if [ -z "$mr_non_checkbox" ]; then
+                mr_checkbox_exception="true"
+              fi
+            fi
+
+            # Threshold table (verbatim, FR-055)
+            if [ "$mr_checkbox_exception" = "true" ]; then
+              mr_size="minor"
+            elif [ "$mr_m2" -le 4 ] && [ "$mr_m3" -eq 0 ] && [ "$mr_m5" -eq 0 ]; then
+              mr_size="minor"
+            elif [ "$mr_m2" -le 24 ] && [ "$mr_m3" -le 5 ] && [ "$mr_m5" -le 1 ]; then
+              mr_size="content"
+            else
+              mr_size="structural"
+            fi
+          fi
+
+          if [ "$mr_size" = "none" ]; then
+            flow_next_line "NEXT continue to ${go_back_from:-${next_stage:-finish}} | WHY $mr_display_file unchanged after $go_back_target re-run; no downstream re-run needed"
+            exit 0
+          fi
+
+          # Base Type A cascade table (research §1.2 Type A; target:size -> tokens).
+          # SPEC_MANUAL_REVIEW/SPEC_MANUAL_UPDATE are advisory text, not real
+          # Stage Table stages, so they are never filtered by done-status.
+          # CLARIFY_COND expands to "clarify" only when the marker condition holds.
+          declare -A mr_cascade=(
+            [constitution:minor]="SPEC_MANUAL_REVIEW analyze"
+            [constitution:content]="SPEC_MANUAL_UPDATE CLARIFY_COND plan checklist tasks analyze"
+            [constitution:structural]="SPEC_MANUAL_UPDATE CLARIFY_COND plan checklist tasks analyze"
+            [specify:minor]="analyze"
+            [specify:content]="plan tasks analyze"
+            [specify:structural]="CLARIFY_COND plan checklist tasks analyze"
+            [clarify:minor]="analyze"
+            [clarify:content]="plan tasks analyze"
+            [clarify:structural]="plan tasks analyze"
+            [plan:minor]="analyze"
+            [plan:content]="tasks analyze"
+            [plan:structural]="tasks analyze"
+            [tasks:minor]="analyze"
+            [tasks:content]="analyze"
+            [tasks:structural]="analyze"
+          )
+
+          mr_base_str="${mr_cascade[$go_back_target:$mr_size]:-}"
+          read -ra mr_base_tokens <<< "$mr_base_str"
+
+          mr_expanded=()
+          for mr_tok in "${mr_base_tokens[@]}"; do
+            case "$mr_tok" in
+              CLARIFY_COND)
+                if [ "$mr_spec_has_marker" = "true" ]; then
+                  mr_expanded+=("clarify")
+                fi
+                ;;
+              "") : ;;
+              *)
+                mr_expanded+=("$mr_tok")
+                ;;
+            esac
+          done
+
+          # Type B3/E: append analyze (if not already present) then bridge
+          # (design §14.4.3: "bridge appended at the end, and analyze added
+          # before it, if not already in the set").
+          if [ "$mr_type" = "B3" ] || [ "$mr_type" = "E" ]; then
+            mr_has_analyze="false"
+            for mr_tok in "${mr_expanded[@]}"; do
+              [ "$mr_tok" = "analyze" ] && mr_has_analyze="true"
+            done
+            if [ "$mr_has_analyze" = "false" ]; then
+              mr_expanded+=("analyze")
+            fi
+            mr_expanded+=("bridge")
+          fi
+
+          # Downstream+done filter (design §14.4.3): a stage is included only
+          # if it is downstream of the target (structurally guaranteed by the
+          # cascade table above) AND already `done` in the Stage Table.
+          mr_final=()
+          for mr_tok in "${mr_expanded[@]}"; do
+            case "$mr_tok" in
+              SPEC_MANUAL_REVIEW) mr_final+=("spec.md manual review") ;;
+              SPEC_MANUAL_UPDATE) mr_final+=("spec.md manual update") ;;
+              *)
+                if [ "${mr_stage_status[$mr_tok]:-}" = "done" ]; then
+                  mr_final+=("$mr_tok")
+                fi
+                ;;
+            esac
+          done
+
+          if [ "${#mr_final[@]}" -eq 0 ]; then
+            flow_next_line "NEXT continue to ${go_back_from:-${next_stage:-finish}} | WHY $mr_display_file changed $mr_size but no downstream stage in the recommended set has completed; continue from current position"
+            exit 0
+          fi
+
+          mr_joined=""
+          for mr_tok in "${mr_final[@]}"; do
+            if [ -z "$mr_joined" ]; then
+              mr_joined="$mr_tok"
+            else
+              mr_joined="$mr_joined → $mr_tok"
+            fi
+          done
+
+          mr_why_detail="M2=+${mr_added}/-${mr_removed}"
+          if [ "$mr_m3" -gt 0 ]; then
+            mr_why_detail="$mr_why_detail, M3+${mr_m3} identifiers"
+          fi
+          if [ "$mr_m5" -gt 0 ]; then
+            mr_why_detail="$mr_why_detail, M5+${mr_m5} sections"
+          fi
+
+          # 0.7.0 Task 3 (#23): the recommended set is accepted and logged with its size, except a set that re-runs
+          # `tasks` once the build has started (still asked: it restarts the build, FR-057).
+          mr_stage_word="stages"
+          [ "${#mr_final[@]}" -eq 1 ] && mr_stage_word="stage"
+          for mr_tok in "${mr_final[@]}"; do
+            [ "$mr_tok" = "tasks" ] && mr_tasks_scope="true" # RC-MUTATION-POINT: tasks-token
+          done
+          mr_ask_line="ASK re-run [$mr_joined] after $go_back_target completed? | WHY $mr_display_file changed $mr_size ($mr_why_detail)"
+          mr_default_or_ask go-back-rerun-set "$go_back_target" "re-run [$mr_joined]" \
+            "size $mr_size, $mr_why_detail, set of ${#mr_final[@]} $mr_stage_word" "$mr_ask_line" \
+            "re-run [$mr_joined] after $go_back_target completed"
+          exit 0
+        else
+          # 0.7.0 Task 3 (#23): could not measure -> re-run the target stage (research default), logged.
+          mr_default_or_ask go-back-unmeasured "$go_back_target" "re-run target stage" \
+            "$(display_rel "$mr_repo_rel_path") unreadable at HEAD" \
+            "ASK could not measure $go_back_target's change: re-run target stage | pick another record | stop? | WHY $(display_rel "$mr_repo_rel_path") unreadable at HEAD" \
+            "$go_back_target"
+          exit 0
+        fi
+      else
+        mr_default_or_ask go-back-target-unknown "$go_back_target" "re-run target stage" \
+          "no canonical output file mapping for $go_back_target" \
+          "ASK unrecognized go-back target '$go_back_target': re-run target stage | pick another record | stop? | WHY no canonical output file mapping for $go_back_target" \
+          "$go_back_target"
+        exit 0
+      fi
+    else
+      mr_default_or_ask repo-root-unresolved "$go_back_target" "re-run target stage" \
+        "git rev-parse --show-toplevel failed for $(display_rel "$feature_dir")" \
+        "ASK could not resolve repository root for $(display_rel "$feature_dir"): re-run target stage | pick another record | stop? | WHY git rev-parse --show-toplevel failed" \
+        "$go_back_target"
+      exit 0
+    fi
+  else
+    # Task 22 (controller ruling, Task 21 review): --measure-rerun with no
+    # open go-back cycle (go_back_target absent) must not fall through
+    # silently into normal mode. Fail closed instead of guessing.
+    echo "--measure-rerun: no open go-back cycle (go_back_target absent)" >&2
+    exit 1
+  fi
+fi
+
+# Shared task-heading grammar (flow-next-C7): flow_next_task_heading_re, defined at the top of this script (--plan-check's C1 heading
+# detection, the Sliceability and Coverage Gate's K count and ID extraction, and --approval-check all match task headings with it).
+
+# Shared plan task-ID extraction (flow-next-C7 class): the Sliceability and Coverage Gate and --reconcile-check both
+# read the task IDs a plan's task headings cite through this one function. Fence-aware (headings inside a code fence
+# do not count); a heading may name several IDs, so every match on the line is printed, advancing past each in turn.
+# Usage: flow_next_plan_heading_ids <id-regex> <plan-file>...; prints one ID per line (unsorted, may repeat).
+flow_next_plan_heading_ids() {
+  awk -v "id_pat=${1/'{3,}'/'{3}[0-9]*'}" -v task_re="$flow_next_task_heading_re" '
+    FNR == 1 { infence = 0 }
+    /^```/ { infence = !infence }
+    !infence && $0 ~ task_re {
+      remainder = $0
+      while (match(remainder, id_pat)) {
+        print substr(remainder, RSTART, RLENGTH)
+        remainder = substr(remainder, RSTART + RLENGTH)
+      }
+    }
+  ' "${@:2}"
+}
+
+# A plan too big for one file is <name>.md plus <name>-part<k>.md siblings, read as one text by the coverage gate and
+# --reconcile-check. Sets flow_next_parts to the named file and each numbered sibling, and flow_next_skipped to the WHY
+# note naming the `-part*` siblings that are not numbered parts (empty when there is none).
+flow_next_plan_parts() {
+  local f k stem="${1%.md}" names=""
+  flow_next_parts=("$1")
+  flow_next_skipped=""
+  [ "$stem" != "$1" ] || return 0
+  for f in "$stem"-[Pp][Aa][Rr][Tt]*.[Mm][Dd]; do
+    [ -e "$f" ] || continue
+    [[ "$f" == "$stem"-part*.md ]] && [[ "${f#"$stem"-part}" =~ ^[0-9]+\.md$ ]] && continue
+    k="${f##*/}"
+    names="$names${names:+, }${k//[^A-Za-z0-9._ -]/?}"
+  done
+  [ -z "$names" ] || flow_next_skipped="; skipped, not a numbered part: $names"
+  for f in "$stem"-part*.md; do
+    k="${f#"$stem"-part}"
+    k="${k%.md}"
+    case "$k" in ''|*[!0-9]*) continue ;; esac
+    [ ! -e "$f" ] || flow_next_parts+=("$f")
+  done
+}
+
+# ============================================================
+# Task 22 (T104-T107): --plan-check mode (Scripted Plan Check Criteria,
+# FR-072; contracts/flow-next-cli.md "Output — --plan-check mode";
+# research/round26-flow-adversarial-review/11-plan-check-script-probe.md
+# "Recommended C1 rule" / "Recommended C2 rule"). Dispatched BEFORE
+# normal-mode logic (controller ruling, Task 21 review): --plan-check never
+# falls through to a NEXT/ASK line and never emits a model-guidance: line.
+# Placed after the FR-054 unreadable-record check above (the record is read
+# first in every mode -- contract is silent on --plan-check's interaction
+# with FR-054, so existing behavior is kept) and after the --measure-rerun
+# block closes.
+# ============================================================
+if [ "$mode" = "plan-check" ]; then
+  # ---- Resolve the plan path: explicit <plan-file> wins; else
+  # sdd_plan_path from the flow record (Task 12 logic, reused verbatim);
+  # else the conventional path. pc_plan_display_path is the string ever
+  # shown to the operator (the unreadable-plan-file error below) -- when
+  # the path came from sdd_plan_path, that field is REPO-RELATIVE by the
+  # flow-record schema, but pc_plan_path itself is resolved to an ABSOLUTE
+  # path (via $pc_repo_root) purely so `-f`/`-r` and the rest of this block
+  # can read the file; the display path must stay the relative value as
+  # given in the record, never that resolved absolute path (fix round 1,
+  # review Important #2; contracts/flow-next-cli.md:16, "no absolute paths
+  # anywhere"). ----
+  if [ -n "$plan_check_file" ]; then
+    pc_plan_path="$plan_check_file"
+    pc_plan_display_path="$plan_check_file"
+  else
+    pc_feature_name=$(basename "$feature_dir")
+    pc_repo_root=$(cd "$feature_dir" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) || pc_repo_root=""
+    if [ -z "$pc_repo_root" ]; then
+      pc_repo_root="$(cd "$feature_dir/../.." && pwd 2>/dev/null)" || pc_repo_root="${HOME-$PWD}"
+    fi
+
+    pc_sdd_plan_path=$(flow_record_read_field "$fr054_frontmatter" "sdd_plan_path") || pc_sdd_plan_path=""
+    pc_sdd_plan_path=$(echo "$pc_sdd_plan_path" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+    if [ -n "$pc_sdd_plan_path" ]; then
+      pc_plan_path="$pc_repo_root/$pc_sdd_plan_path"
+      pc_plan_display_path="$pc_sdd_plan_path"
+    else
+      pc_plan_path="$feature_dir/${pc_feature_name}-sdd-plan.md"
+      pc_plan_display_path="$pc_plan_path"
+    fi
+  fi
+
+  # A split plan is checked part by part, each in its own subshell (the block ends with `exit 0`).
+  pc_first="$pc_plan_path"; pc_first_display="$pc_plan_display_path"
+  flow_next_plan_parts "$pc_plan_path"
+  for pc_plan_path in "${flow_next_parts[@]}"; do
+  if [ "${#flow_next_parts[@]}" -gt 1 ]; then
+    pc_plan_display_path="${pc_first_display%.md}${pc_plan_path#"${pc_first%.md}"}"
+    echo "PLAN-CHECK-PART $(display_rel "$pc_plan_display_path")"
+  fi
+  (
+  # Unreadable plan file: usage/read error (same tier as a missing
+  # feature-dir in normal mode) -- exit 1, one-line stderr reason, no
+  # PLAN-CHECK-* stdout at all.
+  if [ ! -f "$pc_plan_path" ] || [ ! -r "$pc_plan_path" ]; then
+    echo "plan file unreadable: $(display_rel "$pc_plan_display_path")" >&2
+    exit 1
+  fi
+
+  pc_scratch="$(mktemp -d)"
+  trap 'rm -rf "$pc_scratch"' EXIT
+
+  # ---- C1 heading detection: fence-blanked copy (a real "### Task N"
+  # example quoted inside a code fence is not mistaken for a task
+  # boundary), anchored to the heading's own number (a title that
+  # cross-references another task's number does not spawn a spurious
+  # entry). ----
+  pc_nofence="$pc_scratch/plan_nofence.md"
+  awk '
+    /^```/ { infence = !infence; print ""; next }
+    infence { print ""; next }
+    { print }
+  ' "$pc_plan_path" > "$pc_nofence"
+
+  mapfile -t pc_head_lines < <(grep -noE "$flow_next_task_heading_re" "$pc_nofence" | cut -d: -f1)
+
+  pc_total_lines=$(awk 'END { print NR }' "$pc_plan_path")  # counts an unterminated last line, which wc -l does not
+
+  declare -a pc_task_num=() pc_task_block=() pc_task_flat=() pc_task_testpaths=()
+
+  # _pc_flatten <in> <out>: join soft-wrapped continuation lines into one
+  # physical line each (FR-072's flattening rule): a line starts a fresh
+  # buffer only if blank or beginning with -, #, ```, or a bold field
+  # label; otherwise it continues the previous buffer.
+  _pc_flatten() {
+    awk '
+      function flush() { if (buf != "") { print buf; buf = "" } }
+      /^[[:space:]]*$/ { flush(); print ""; next }
+      /^[[:space:]]*(-|#|```|\*\*[A-Za-z])/ { flush(); buf = $0; next }
+      { buf = (buf == "") ? $0 : buf " " $0 }
+      END { flush() }
+    ' "$1" > "$2"
+  }
+
+  declare -A pc_num_occurrences=()
+
+  for pc_i in "${!pc_head_lines[@]}"; do
+    pc_start="${pc_head_lines[$pc_i]}"
+    if [ "$((pc_i + 1))" -lt "${#pc_head_lines[@]}" ]; then
+      pc_end=$(( ${pc_head_lines[$((pc_i + 1))]} - 1 ))
+    else
+      pc_end="$pc_total_lines"
+    fi
+    pc_headtext=$(sed -n "${pc_start}p" "$pc_plan_path")
+    pc_n=$(printf '%s' "$pc_headtext" | grep -oE "$flow_next_task_heading_re" | grep -oE '[0-9]+' | sed -n '1p') || pc_n=""
+    # Keyed by loop position (pc_i), never by the extracted task number
+    # (pc_n): two real headings can share a number (e.g. a manual B2 plan
+    # edit per bridge.md, which never re-runs renumbering), and keying by
+    # number silently overwrote the earlier task's scratch file before it
+    # was evaluated (final review 2, finding I-1). pc_n is kept only for
+    # display and for duplicate detection below.
+    pc_blockfile="$pc_scratch/task_pos_${pc_i}.block"
+    pc_flatfile="$pc_scratch/task_pos_${pc_i}.flat"
+    sed -n "${pc_start},${pc_end}p" "$pc_plan_path" > "$pc_blockfile"
+    _pc_flatten "$pc_blockfile" "$pc_flatfile"
+
+    pc_testpaths=$(grep -oE '(Test:|Tests for this task:)[^`]*`[^`]+`' "$pc_flatfile" \
+      | grep -oE '`[^`]+`' | tr -d '`' | sort -u | tr '\n' '|') || pc_testpaths=""
+
+    pc_task_num[$pc_i]="$pc_n"
+    pc_task_block[$pc_i]="$pc_blockfile"
+    pc_task_flat[$pc_i]="$pc_flatfile"
+    pc_task_testpaths[$pc_i]="$pc_testpaths"
+
+    if [ -n "$pc_n" ]; then
+      if [ -n "${pc_num_occurrences[$pc_n]:-}" ]; then
+        pc_num_occurrences[$pc_n]="${pc_num_occurrences[$pc_n]},${pc_start}"
+      else
+        pc_num_occurrences[$pc_n]="${pc_start}"
+      fi
+    fi
+  done
+
+  # ---- C1 regex vocabulary (recommended rule, verbatim:
+  # research/round26-flow-adversarial-review/11-plan-check-script-probe.md
+  # "Recommended C1 rule"). ----
+  pc_exempt_re='^No failing test:[[:space:]]*[^[:space:]]'
+  pc_write_a='(Write|Add)[^.]{0,20}(the |both |a )?(failing|repointed|amended)[^.]{0,15}(tests?|checks?)'
+  pc_write_b='(Write|Add)[^.]{0,20}(the |both |a )?(tests?|checks?)[^.]{0,40}(first|fail)'
+  pc_write_c='\*\*TDD:\*\*.*[Ww]rite'
+  pc_runfail_a='(run|watch)[^.]{0,60}(to (confirm|verify|see)|and (confirm|expect)|now and confirm)[^.]{0,60}fail'
+  pc_runfail_b='confirm[^.]{0,20}(it|they|the test|the tests)[^.]{0,20}(currently )?fail'
+  pc_runfail_c='Expected:[[:space:]]*FAIL'
+  pc_runfail_d='\*\*TDD:\*\*.*(watch|confirm)[^.]*fail'
+  pc_runfail_e='expect[^.]{0,80}\bfail'
+
+  # ---- C2 setup: determine NOT-EVALUATED status up front (before the
+  # per-task loop below) so C1 and C2 can be printed interleaved, per task,
+  # in one pass (fix round 1, review Important #1: contracts/flow-next-cli.md
+  # "Output — --plan-check mode" reads literally as one C1 line then one C2
+  # line per task, in task order, with BOTH summary lines -- or the single
+  # NOT-EVALUATED line -- only at the very end). ----
+  pc_spec_file="${feature_dir%/}/spec.md"
+  pc_tasks_file="${feature_dir%/}/tasks.md"
+
+  pc_c2_skip=""
+  pc_c2_skip_file=""
+  pc_c2_skip_reason=""
+
+  if [ ! -f "$pc_spec_file" ] || [ ! -r "$pc_spec_file" ]; then
+    pc_c2_skip="true"
+    pc_c2_skip_file="$pc_spec_file"
+    pc_c2_skip_reason="unreadable"
+  elif [ ! -f "$pc_tasks_file" ] || [ ! -r "$pc_tasks_file" ]; then
+    pc_c2_skip="true"
+    pc_c2_skip_file="$pc_tasks_file"
+    pc_c2_skip_reason="unreadable"
+  else
+    pc_fr_ids="$pc_scratch/fr_ids"
+    pc_sc_ids="$pc_scratch/sc_ids"
+    pc_t_ids="$pc_scratch/t_ids"
+    grep -ohE 'FR-[0-9]+' "$pc_spec_file" 2>/dev/null | sort -u > "$pc_fr_ids" || true
+    grep -ohE 'SC-[0-9]+' "$pc_spec_file" 2>/dev/null | sort -u > "$pc_sc_ids" || true
+    grep -ohE 'T[0-9]{3,}' "$pc_tasks_file" 2>/dev/null | sort -u > "$pc_t_ids" || true
+
+    pc_spec_id_count=$(grep -ohE 'FR-[0-9]+|SC-[0-9]+' "$pc_spec_file" 2>/dev/null | wc -l | tr -d ' ') || pc_spec_id_count=0
+    pc_tasks_id_count=$(grep -ohE 'T[0-9]{3,}' "$pc_tasks_file" 2>/dev/null | wc -l | tr -d ' ') || pc_tasks_id_count=0
+
+    if [ "$pc_spec_id_count" -eq 0 ]; then
+      pc_c2_skip="true"
+      pc_c2_skip_file="$pc_spec_file"
+      pc_c2_skip_reason="malformed: no FR/SC/T### identifiers parsed"
+    elif [ "$pc_tasks_id_count" -eq 0 ]; then
+      pc_c2_skip="true"
+      pc_c2_skip_file="$pc_tasks_file"
+      pc_c2_skip_reason="malformed: no FR/SC/T### identifiers parsed"
+    fi
+  fi
+
+  _pc_id_exists() {
+    case "$1" in
+      FR-*) grep -qxF "$1" "$pc_fr_ids" ;;
+      SC-*) grep -qxF "$1" "$pc_sc_ids" ;;
+      T*)   grep -qxF "$1" "$pc_t_ids" ;;
+      *)    return 1 ;;
+    esac
+  }
+  _pc_cited_ids() {
+    grep -ohE '\bFR-[0-9]+\b|\bSC-[0-9]+\b|\bT[0-9]{3,}\b' "$1" 2>/dev/null
+  }
+  _pc_first_existing_citation() {
+    local f="$1" id
+    while IFS= read -r id; do
+      [ -z "$id" ] && continue
+      if _pc_id_exists "$id"; then
+        printf '%s' "$id"
+        return 0
+      fi
+    done < <(_pc_cited_ids "$f")
+    return 1
+  }
+
+  pc_c1_pass=0
+  pc_c1_fail=0
+  pc_c1_exempt=0
+  pc_c2_pass=0
+  pc_c2_fail=0
+  pc_c4_pass=0
+  pc_c4_fail=0
+
+  # _pc_field_state <task-block> <marker> <sibling-marker>: whether the task carries a line starting with <marker>
+  # (for C4, '**Files:**' or '**Interfaces:**') with content: ok (text after the marker on its own line, or a
+  # non-blank line directly under it that is not a heading or the <sibling-marker> line), empty (marker, no
+  # content), or missing. Fence-aware: a marker or content inside a code fence does not count. Literal match
+  # (index(), not a regex), so the asterisks need no escaping.
+  _pc_field_state() {
+    awk -v mk="$2" -v sib="$3" '
+      /^(```|~~~)/ {
+        if (!infence) { infence = 1; fence = substr($0, 1, 3) }
+        else if (substr($0, 1, 3) == fence) infence = 0
+        next
+      }
+      infence { next }
+      state == "" && index($0, mk) == 1 {
+        rest = substr($0, length(mk) + 1)
+        if (rest ~ /[^[:space:]]/) { state = "ok"; exit }
+        state = "scan"; next
+      }
+      state == "scan" {
+        if ($0 !~ /[^[:space:]]/) exit
+        if ($0 ~ /^#+[ \t]/) exit
+        if (index($0, sib) == 1) exit
+        state = "ok"; exit
+      }
+      END { print (state == "ok") ? "ok" : (state == "scan" ? "empty" : "missing") }
+    ' "$1"
+  }
+
+  for pc_i in "${!pc_head_lines[@]}"; do
+    pc_n="${pc_task_num[$pc_i]}"
+    pc_f="${pc_task_block[$pc_i]}"
+    pc_fflat="${pc_task_flat[$pc_i]}"
+
+    # -------------------- C1 --------------------
+    if grep -qE "$pc_exempt_re" "$pc_f"; then
+      pc_reason=$(grep -E -m1 "$pc_exempt_re" "$pc_f") || pc_reason=""
+      echo "PLAN-CHECK-C1 Task ${pc_n} EXEMPT | WHY ${pc_reason}"
+      pc_c1_exempt=$((pc_c1_exempt + 1))
+    else
+      pc_w=0
+      grep -qiE "$pc_write_a" "$pc_fflat" && pc_w=1
+      grep -qiE "$pc_write_b" "$pc_fflat" && pc_w=1
+      grep -qE  "$pc_write_c" "$pc_fflat" && pc_w=1
+      pc_r=0
+      grep -qiE "$pc_runfail_a" "$pc_fflat" && pc_r=1
+      grep -qiE "$pc_runfail_b" "$pc_fflat" && pc_r=1
+      grep -qE  "$pc_runfail_c" "$pc_fflat" && pc_r=1
+      grep -qE  "$pc_runfail_d" "$pc_fflat" && pc_r=1
+      grep -qiE "$pc_runfail_e" "$pc_fflat" && pc_r=1
+
+      if [ "$pc_w" -eq 1 ] && [ "$pc_r" -eq 1 ]; then
+        echo "PLAN-CHECK-C1 Task ${pc_n} PASS | WHY write-and-run-fail evidence found in this task"
+        pc_c1_pass=$((pc_c1_pass + 1))
+      elif [ "$pc_r" -eq 1 ] && [ "$pc_w" -eq 0 ]; then
+        pc_cross=""
+        pc_my_paths="${pc_task_testpaths[$pc_i]}"
+        if [ -n "$pc_my_paths" ]; then
+          for pc_j in "${!pc_head_lines[@]}"; do
+            [ "$pc_j" -ge "$pc_i" ] && continue
+            pc_other_paths="${pc_task_testpaths[$pc_j]}"
+            [ -z "$pc_other_paths" ] && continue
+            IFS='|' read -ra pc_mine <<< "$pc_my_paths"
+            for pc_p in "${pc_mine[@]}"; do
+              [ -z "$pc_p" ] && continue
+              case "|$pc_other_paths|" in
+                *"|$pc_p|"*)
+                  if grep -qiE "$pc_write_a" "${pc_task_flat[$pc_j]}" || grep -qiE "$pc_write_b" "${pc_task_flat[$pc_j]}" || grep -qE "$pc_write_c" "${pc_task_flat[$pc_j]}"; then
+                    pc_cross="Task ${pc_task_num[$pc_j]}"
+                  fi
+                  ;;
+              esac
+            done
+          done
+        fi
+        if [ -n "$pc_cross" ]; then
+          echo "PLAN-CHECK-C1 Task ${pc_n} PASS | WHY run-fail-evidence in this task; write-evidence found in ${pc_cross} (backward cross-task fallback)"
+          pc_c1_pass=$((pc_c1_pass + 1))
+        else
+          echo "PLAN-CHECK-C1 Task ${pc_n} FAIL | WHY run-fail-evidence present but no write-evidence in this task or an earlier sibling sharing its Test: path"
+          pc_c1_fail=$((pc_c1_fail + 1))
+        fi
+      else
+        echo "PLAN-CHECK-C1 Task ${pc_n} FAIL | WHY no exemption and no write-and-run-fail evidence found (write=${pc_w} run-fail=${pc_r})"
+        pc_c1_fail=$((pc_c1_fail + 1))
+      fi
+    fi
+
+    # -------------------- C2 (skipped entirely, per task, when NOT-EVALUATED) --------------------
+    if [ "$pc_c2_skip" != "true" ]; then
+      pc_combined="$pc_scratch/task_pos_${pc_i}_combined.txt"
+      cp "$pc_fflat" "$pc_combined"
+      grep -E "\|[[:space:]]*Task[[:space:]]+${pc_n}[:[:space:]]" "$pc_plan_path" >> "$pc_combined" 2>/dev/null || true
+
+      if pc_cite_id=$(_pc_first_existing_citation "$pc_combined"); then
+        echo "PLAN-CHECK-C2 Task ${pc_n} PASS | WHY task cites existing id ${pc_cite_id}"
+        pc_c2_pass=$((pc_c2_pass + 1))
+      else
+        pc_allcited=$(_pc_cited_ids "$pc_combined" | sort -u | tr '\n' ' ') || pc_allcited=""
+        if [ -n "$pc_allcited" ]; then
+          echo "PLAN-CHECK-C2 Task ${pc_n} FAIL | WHY no existing FR/SC/T### id resolved (seen: ${pc_allcited% })"
+        else
+          echo "PLAN-CHECK-C2 Task ${pc_n} FAIL | WHY no FR/SC/T### id seen anywhere in heading, body, or Traceability table"
+        fi
+        pc_c2_fail=$((pc_c2_fail + 1))
+      fi
+    fi
+
+    # -------------------- C4 (Files and Interfaces lines) --------------------
+    # Evidence-only, like C1 and C2: PASS when the task carries a '**Files:**' line and an '**Interfaces:**' line,
+    # each with content (the writing-plans task template requires both); FAIL names what is missing or empty.
+    # Ported from the retired supespec-plan validator's check_files_and_interfaces.
+    pc_c4_files=$(_pc_field_state "$pc_f" '**Files:**' '**Interfaces:**')
+    pc_c4_ifc=$(_pc_field_state "$pc_f" '**Interfaces:**' '**Files:**')
+    if [ "$pc_c4_files" = "ok" ] && [ "$pc_c4_ifc" = "ok" ]; then
+      echo "PLAN-CHECK-C4 Task ${pc_n} PASS | WHY task carries a Files line and an Interfaces line with content"
+      pc_c4_pass=$((pc_c4_pass + 1))
+    else
+      if [ "$pc_c4_files" != "ok" ] && [ "$pc_c4_ifc" != "ok" ]; then
+        pc_c4_what='**Files:** and **Interfaces:**'
+      elif [ "$pc_c4_files" != "ok" ]; then
+        pc_c4_what='**Files:**'
+      else
+        pc_c4_what='**Interfaces:**'
+      fi
+      echo "PLAN-CHECK-C4 Task ${pc_n} FAIL | WHY missing ${pc_c4_what} (absent, or no content under the marker)"
+      pc_c4_fail=$((pc_c4_fail + 1))
+    fi
+  done
+
+  # ---- Duplicate task numbers: surfaced visibly, never silently applied
+  # (project rule: Never Silently Decide; final review 2, finding I-1).
+  # Each heading above already got its own evaluation keyed by loop
+  # position; this only reports the collision itself, once per number,
+  # after all per-task lines and before the summaries. Evidence-only, per
+  # FR-072's own contract -- never affects exit code or pass/fail counts. ----
+  for pc_dup_n in "${!pc_num_occurrences[@]}"; do
+    pc_dup_lines="${pc_num_occurrences[$pc_dup_n]}"
+    pc_dup_count=$(( $(printf '%s' "$pc_dup_lines" | tr -cd ',' | wc -c) + 1 ))
+    if [ "$pc_dup_count" -gt 1 ]; then
+      echo "PLAN-CHECK-DUPLICATE Task ${pc_dup_n} | WHY ${pc_dup_count} headings share this task number (plan lines ${pc_dup_lines})"
+    fi
+  done
+
+  # ---- C5 (contiguous task numbering) and C7 (interstitial headings): plan-level, one line each, evidence-only.
+  # Ported from the retired supespec-plan validator (check_contiguous_numbering). C3 (tick line) and C6 (Invented Items)
+  # were removed in 0.4.0: the main session writes the plan, and old plans that carry them stay valid.
+  # C7 (non-Task heading between two Task headings), C8 (a Traceability table before Task 1), C9 (no heading after the
+  # last task) and C10 (no content after a closing rule) are ported below. ----
+  if [ "${#pc_head_lines[@]}" -eq 0 ]; then
+    echo "PLAN-CHECK-C5 NOT-EVALUATED | WHY plan has no task headings"
+  else
+    pc_c5_seen="${pc_task_num[*]}"
+    pc_c5_want=$(seq -s ' ' 1 "${#pc_head_lines[@]}")
+    if [ "$pc_c5_seen" = "$pc_c5_want" ]; then
+      echo "PLAN-CHECK-C5 PASS | WHY ${#pc_head_lines[@]} task numbers are unique and contiguous from 1"
+    else
+      echo "PLAN-CHECK-C5 FAIL | WHY task numbers ${pc_c5_seen} are not contiguous from 1 (expected ${pc_c5_want})"
+    fi
+  fi
+
+  # C7: a heading between two Task headings that is not itself a Task heading. The vendor task-brief awk resets only
+  # on the next Task heading, so such a heading (and what follows it) is folded into the preceding task's brief.
+  # Ported from the retired validator's find_violations (interstitial). Headings before the first Task, after the
+  # last one, and inside a ``` or ~~~ fence do not count. Task headings are recognised with the shared grammar.
+  if [ "${#pc_head_lines[@]}" -eq 0 ]; then
+    echo "PLAN-CHECK-C7 NOT-EVALUATED | WHY plan has no task headings"
+  else
+    pc_c7=$(awk -v first="${pc_head_lines[0]}" -v last="${pc_head_lines[$((${#pc_head_lines[@]} - 1))]}" \
+        -v task_re="$flow_next_task_heading_re" '
+      /^(```|~~~)/ {
+        if (!infence) { infence = 1; fence = substr($0, 1, 3) }
+        else if (substr($0, 1, 3) == fence) infence = 0
+        next
+      }
+      infence { next }
+      NR > first && NR < last && $0 ~ /^#+[ \t]/ && $0 !~ task_re {
+        h = $0; if (length(h) > 70) h = substr(h, 1, 70) "..."
+        out = out (out == "" ? "" : "; ") "line " NR ": " h
+      }
+      END { print out }
+    ' "$pc_plan_path")
+    if [ -z "$pc_c7" ]; then
+      echo "PLAN-CHECK-C7 PASS | WHY no non-Task heading between Task headings"
+    else
+      echo "PLAN-CHECK-C7 FAIL | WHY non-Task heading between tasks is folded into the preceding task's brief by the vendor task-brief: ${pc_c7}"
+    fi
+  fi
+
+  # C8, C9, C10: the other three rules of the retired validator (check_traceability_before_task1, the trailing headings
+  # of find_violations, check_trailing_unheaded_content). Fenced lines never count.
+  if [ "${#pc_head_lines[@]}" -eq 0 ]; then
+    for pc_c in C8 C9 C10; do echo "PLAN-CHECK-${pc_c} NOT-EVALUATED | WHY plan has no task headings"; done
+  else
+    awk -v first="${pc_head_lines[0]}" -v last="${pc_head_lines[$((${#pc_head_lines[@]} - 1))]}" '
+      /^(```|~~~)/ {
+        if (!infence) { infence = 1; fence = substr($0, 1, 3) }
+        else if (substr($0, 1, 3) == fence) infence = 0
+        next
+      }
+      infence { next }
+      NR < first && /^#+[ \t]/ {
+        intrace = (tolower($0) ~ /^#+[ \t]+traceability([^a-z0-9_]|$)/)
+        if (intrace) trace = 1
+        next
+      }
+      NR < first && intrace && index($0, "|") { row = 1 }
+      NR > last && /^#+[ \t]/ {
+        h = $0; if (length(h) > 70) h = substr(h, 1, 70) "..."
+        after = after (after == "" ? "" : "; ") "line " NR ": " h
+      }
+      NR > last && rule && !tail && /[^ \t\r]/ { tail = rule }
+      NR > last && !rule && /^---+[ \t\r]*$/ { rule = NR }
+      END {
+        if (row) print "PLAN-CHECK-C8 PASS | WHY a Traceability table precedes Task 1"
+        else if (trace) print "PLAN-CHECK-C8 FAIL | WHY the Traceability heading before Task 1 has no table row"
+        else print "PLAN-CHECK-C8 FAIL | WHY no Traceability heading before Task 1"
+        if (after == "") print "PLAN-CHECK-C9 PASS | WHY no heading after the last task"
+        else print "PLAN-CHECK-C9 FAIL | WHY heading after the last task is folded into its brief: " after
+        if (!tail) print "PLAN-CHECK-C10 PASS | WHY no content after a closing rule in the last task"
+        else print "PLAN-CHECK-C10 FAIL | WHY content after the horizontal rule at line " tail " is folded into the last task brief"
+      }
+    ' "$pc_plan_path"
+  fi
+
+  # ---- Summaries: C1 SUMMARY always; then C2 SUMMARY, or the single
+  # NOT-EVALUATED line in its place (contracts/flow-next-cli.md:95-96,
+  # controller ruling round 1). ----
+  echo "PLAN-CHECK-C1 SUMMARY ${pc_c1_pass} pass, ${pc_c1_fail} fail, ${pc_c1_exempt} exempt"
+
+  if [ "$pc_c2_skip" = "true" ]; then
+    echo "PLAN-CHECK-C2 NOT-EVALUATED | WHY $(display_rel "$pc_c2_skip_file") ${pc_c2_skip_reason}"
+  else
+    echo "PLAN-CHECK-C2 SUMMARY ${pc_c2_pass} pass, ${pc_c2_fail} fail"
+  fi
+  echo "PLAN-CHECK-C4 SUMMARY ${pc_c4_pass} pass, ${pc_c4_fail} fail"
+  )
+  pc_rc=$?
+  [ "$pc_rc" -eq 0 ] || exit "$pc_rc"
+  done
+
+  exit 0
+fi
+
+# ============================================================
+# Read-Only Reconcile Check (Checkbox Reconcile Seam S6, FR-034; contracts/flow-next-cli.md
+# "Output -- --reconcile-check mode"). Writes nothing and commits nothing. Prints exactly one line:
+# the beyond-flips ASK (tasks.md changed by more than checkbox flips since the bridge commit), else the
+# open-task ASK (plan-cited tasks still "- [ ]"), else NEXT finish. Both conditions: beyond-flips wins.
+# An unreadable tasks.md or plan, or a plan no commit touches, exits 1: never reported as all clear.
+# ============================================================
+if [ "$mode" = "reconcile-check" ]; then
+  rc_fail() {
+    echo "--reconcile-check: $1" >&2
+    exit 1
+  }
+
+  rc_feature_name=$(basename "$feature_dir")
+  rc_repo_root=$(git -C "$feature_dir" rev-parse --show-toplevel 2>/dev/null) || rc_repo_root=""
+  rc_prefix=$(git -C "$feature_dir" rev-parse --show-prefix 2>/dev/null) || rc_prefix=""
+  rc_tasks_file="${feature_dir%/}/tasks.md"
+
+  rc_sdd_plan_path=$(flow_record_read_field "$fr054_frontmatter" "sdd_plan_path") || rc_sdd_plan_path=""
+  rc_sdd_plan_path=$(echo "$rc_sdd_plan_path" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  if [ -n "$rc_sdd_plan_path" ]; then
+    rc_plan_rel="$rc_sdd_plan_path"
+    rc_plan_path="${rc_repo_root:-$(cd "$feature_dir/../.." && pwd)}/$rc_sdd_plan_path"
+  else
+    rc_plan_rel="${rc_prefix}${rc_feature_name}-sdd-plan.md"
+    rc_plan_path="${feature_dir%/}/${rc_feature_name}-sdd-plan.md"
+  fi
+
+  if [ ! -f "$rc_tasks_file" ] || [ ! -r "$rc_tasks_file" ]; then # RC-MUTATION-POINT: tasks-unreadable
+    rc_fail "could not evaluate: unreadable $(display_rel "$rc_tasks_file")"
+  fi
+  if [ ! -f "$rc_plan_path" ] || [ ! -r "$rc_plan_path" ]; then # RC-MUTATION-POINT: plan-unreadable
+    rc_fail "could not evaluate: unreadable plan $(display_rel "$rc_plan_rel")"
+  fi
+  [ -n "$rc_repo_root" ] || rc_fail "could not evaluate: not inside a git repository, so there is no bridge commit to compare against"
+
+  flow_next_plan_parts "$rc_plan_path"
+  rc_plan_rels=("$rc_plan_rel")
+  for rc_part in "${flow_next_parts[@]:1}"; do
+    if [ ! -f "$rc_part" ] || [ ! -r "$rc_part" ]; then
+      rc_fail "could not evaluate: unreadable plan $(display_rel "$rc_part")"
+    fi
+    rc_plan_rels+=("${rc_plan_rel%.md}${rc_part#"${rc_plan_path%.md}"}")
+  done
+
+  # Bridge commit: the last commit touching the plan path (any part of it).
+  rc_bridge_sha=$(git -C "$rc_repo_root" log -1 --format=%h -- "${rc_plan_rels[@]}" 2>/dev/null) || rc_bridge_sha=""
+  [ -n "$rc_bridge_sha" ] || rc_fail "could not evaluate: no commit touches $(display_rel "$rc_plan_rel"), so there is no bridge commit to compare against"
+  rc_bridge_tasks=$(git -C "$rc_repo_root" show "${rc_bridge_sha}:${rc_prefix}tasks.md" 2>/dev/null) \
+    || rc_fail "could not evaluate: tasks.md is not in bridge commit $rc_bridge_sha"
+
+  # Late plan commit (Task 61, I2): the bridge commit is the baseline the beyond-flips guard compares against, so it
+  # is only a baseline when it precedes the build. If the plan's FIRST commit comes after a tasks.md checkbox-tick
+  # commit (a commit that checked an ID the previous version had open), the plan was committed late, tasks.md is
+  # then compared with itself, and the guard would pass vacuously. That is refused with an ASK, never reported as
+  # all clear. Ordering is by history: only tick commits that are ancestors of the plan's first commit count.
+  rc_id_pat_late="${flow_next_default_task_id_pattern#*\] }"
+  rc_plan_first_full=$(git -C "$rc_repo_root" log --reverse --format=%H -- "${rc_plan_rels[@]}" 2>/dev/null | sed -n '1p') || rc_plan_first_full=""
+  rc_late_tick=""
+  rc_parents=""
+  [ -n "$rc_plan_first_full" ] && rc_parents=$(git -C "$rc_repo_root" rev-list --parents -n 1 "$rc_plan_first_full" 2>/dev/null | cut -d' ' -f2-) || rc_parents=""
+  if [ -n "$rc_parents" ]; then
+    while IFS= read -r rc_c; do
+      [ -n "$rc_c" ] || continue
+      rc_c_before=$(git -C "$rc_repo_root" show "${rc_c}^:${rc_prefix}tasks.md" 2>/dev/null) || continue
+      rc_c_after=$(git -C "$rc_repo_root" show "${rc_c}:${rc_prefix}tasks.md" 2>/dev/null) || continue
+      rc_c_open=$(printf '%s\n' "$rc_c_before" | grep -E "^- \[ \] $rc_id_pat_late" | sed -E "s/^- \[ \] ($rc_id_pat_late).*/\1/" | sort -u) || rc_c_open=""
+      rc_c_checked=$(printf '%s\n' "$rc_c_after" | grep -E "^- \[[Xx]\] $rc_id_pat_late" | sed -E "s/^- \[[Xx]\] ($rc_id_pat_late).*/\1/" | sort -u) || rc_c_checked=""
+      if [ -n "$(comm -12 <(printf '%s\n' "$rc_c_open") <(printf '%s\n' "$rc_c_checked") | grep -v '^$')" ]; then
+        rc_late_tick=$(git -C "$rc_repo_root" rev-parse --short "$rc_c")
+        break
+      fi
+    done < <(git -C "$rc_repo_root" log --format=%H $rc_parents -- "${rc_prefix}tasks.md" 2>/dev/null)
+  fi
+  # 0.7.0 Task 3 (#19): the first time, the beyond-flips comparison is skipped for this run and the skip is logged on
+  # the reconcile row (auto-decision: late-plan-baseline); an edit beyond checkbox flips goes unnoticed in this one case.
+  # A second occurrence, a damaged record or a record with no reconcile row to log on asks instead.
+  rc_late_skip="false"
+  rc_late_ask="ASK the plan was first committed ($(git -C "$rc_repo_root" rev-parse --short "${rc_plan_first_full:-HEAD}" 2>/dev/null)) after a tasks.md checkbox-tick commit (${rc_late_tick}), so there is no bridge baseline to compare against: re-bridge | proceed with reason | stop?"
+  rc_late_token="auto-decision: late-plan-baseline = skip the beyond-checkbox comparison (plan first committed after a checkbox-tick commit, so an edit beyond checkbox flips goes unnoticed this run)"
+  if [ -n "$rc_late_tick" ]; then # RC-MUTATION-POINT: late-plan
+    if ad_default_allowed late-plan-baseline reconcile "skip the beyond-checkbox comparison" "plan first committed after a checkbox-tick commit, so an edit beyond checkbox flips goes unnoticed this run"; then # RC-MUTATION-POINT: late-skip-allowed
+      rc_late_skip="true"
+    else
+      flow_next_line "$rc_late_ask"
+      exit 0
+    fi
+  fi
+
+  # Checkbox flips normalised away, the same flip exception Change Size Classification (FR-055) uses.
+  rc_norm_checkbox() {
+    sed -E 's/^([[:space:]]*)- \[[ xX]\]/\1- [?]/'
+  }
+  rc_beyond_flips="false"
+  if [ "$rc_late_skip" != "true" ] && [ "$(printf '%s\n' "$rc_bridge_tasks" | rc_norm_checkbox)" != "$(rc_norm_checkbox < "$rc_tasks_file")" ]; then # RC-MUTATION-POINT: beyond-flips
+    rc_beyond_flips="true"
+  fi
+
+  # Open plan-cited IDs: plan task-heading IDs (fence-aware, shared heading grammar) still "- [ ]" in tasks.md.
+  rc_id_pattern="${flow_next_default_task_id_pattern#*\] }"
+  rc_plan_ids=$(flow_next_plan_heading_ids "$rc_id_pattern" "${flow_next_parts[@]}" | sort -u) || rc_plan_ids=""
+  # A part the bridge commit held and the disk no longer does: the IDs only it cited would drop out unnoticed.
+  rc_gone_ids=""
+  rc_stem_rel="${rc_plan_rel%.md}"
+  while IFS= read -r rc_part; do
+    case "$rc_part" in "$rc_stem_rel"-part*.md) ;; *) continue ;; esac
+    rc_k="${rc_part#"$rc_stem_rel"-part}"
+    case "${rc_k%.md}" in ''|*[!0-9]*) continue ;; esac
+    [ ! -e "$rc_repo_root/$rc_part" ] || continue
+    rc_gone_ids="$rc_gone_ids
+$(git -C "$rc_repo_root" show "${rc_bridge_sha}:${rc_part}" 2>/dev/null | flow_next_plan_heading_ids "$rc_id_pattern" -)"
+  done < <(git -C "$rc_repo_root" ls-tree --name-only "$rc_bridge_sha" -- "$(dirname "$rc_plan_rel")/" 2>/dev/null)
+  rc_gone_ids=$(comm -23 <(printf '%s\n' "$rc_gone_ids" | sort -u) <(printf '%s\n' "$rc_plan_ids") | grep -v '^$' | paste -sd, -) || rc_gone_ids=""
+  rc_open_ids=$(grep -E "^- \[ \] $rc_id_pattern" "$rc_tasks_file" | sed -E "s/^- \[ \] ($rc_id_pattern).*/\1/" | sort -u) || rc_open_ids="" # RC-MUTATION-POINT: open-lines
+  rc_all_ids=$(grep -E "^- \[[ Xx]\] $rc_id_pattern" "$rc_tasks_file" | sed -E "s/^- \[[ Xx]\] ($rc_id_pattern).*/\1/" | sort -u) || rc_all_ids="" # RC-MUTATION-POINT: all-lines
+  rc_open_cited=$(comm -12 <(printf '%s\n' "$rc_plan_ids") <(printf '%s\n' "$rc_open_ids") | grep -v '^$' | paste -sd, -) || rc_open_cited=""
+
+  if [ "$rc_beyond_flips" = "true" ]; then # RC-MUTATION-POINT: precedence
+    flow_next_line "ASK tasks.md changed beyond checkbox flips since the bridge (${rc_bridge_sha}): re-bridge | proceed with reason | stop?"
+  elif [ -z "$rc_all_ids" ]; then # RC-MUTATION-POINT: no-task-lines
+    rc_fail "could not evaluate: no task lines in $(display_rel "$rc_tasks_file")"
+  elif [ -n "$(comm -23 <(printf '%s\n' "$rc_plan_ids") <(printf '%s\n' "$rc_all_ids") | grep -v '^$')" ]; then # RC-MUTATION-POINT: absent-ids
+    rc_fail "could not evaluate: the plan cites IDs absent from $(display_rel "$rc_tasks_file"): $(comm -23 <(printf '%s\n' "$rc_plan_ids") <(printf '%s\n' "$rc_all_ids") | grep -v '^$' | paste -sd, -)"
+  elif [ -n "$rc_gone_ids" ]; then
+    rc_fail "could not evaluate: a plan part is gone since the bridge (${rc_bridge_sha}), and no part cites: ${rc_gone_ids}"
+  elif [ -n "$rc_open_cited" ]; then
+    rc_open_ask="ASK tasks cited by the plan but still open: ${rc_open_cited} — re-run the open tasks | leave open with reason | stop?"
+    if [ "$rc_late_skip" = "true" ]; then
+      # Asked anyway; the skipped comparison is still shown and logged (never silently decided).
+      flow_next_line "$rc_open_ask | SAY ${rc_late_token} | THEN append \`${rc_late_token}\` to the reconcile row Note"
+    else
+      # 0.7.0 Task 4 (#17): re-run the open tasks once (NEXT bridge, the Bridge Seam for the unchecked IDs), logged; the
+      # question stays for the second occurrence, a damaged or unreadable record and a missing reconcile row or registry.
+      rc_note=""
+      case "$(ad_budget_state)" in set\ *) rc_note=". Note: budget_usd is set and stops nothing" ;; esac
+      flow_next_default_or_ask open-tasks reconcile "re-run the open tasks once" "tasks still open after the build: ${rc_open_cited}${rc_note}" \
+        "$rc_open_ask" bridge
+    fi
+  elif [ "$rc_late_skip" = "true" ]; then
+    flow_next_auto_decision late-plan-baseline reconcile "skip the beyond-checkbox comparison" "plan first committed after a checkbox-tick commit, so an edit beyond checkbox flips goes unnoticed this run" \
+      "$rc_late_ask" finish
+  else
+    flow_next_line "NEXT finish | WHY every plan-cited task is checked in tasks.md"
+  fi
+  exit 0
+fi
+
+# Check for S1 Brainstorm-to-Specify Seam:
+# When the last done stage is 'brainstorm' and the next stage is a pending 'specify', or a pending
+# 'constitution' (Conditional Constitution Stage) that is followed by a 'specify' row: the seam is
+# asked before the constitution stage, so Spec Kit is not entered without the operator's answer.
+# The specify-row existence guard keeps a custom flow with no specify row from a spurious ASK.
+# Once constitution is done it is the last done row, so the seam does not re-ask. A stopped or
+# running stage is re-offered as NEXT instead (Stalled-Stage Resume, R-1).
+#
+# 0.7.0 Task 5 (#14): the route question is asked INSIDE the brainstorm (SKILL.md, S1), batched with the brainstorm's own
+# questions, and the answer is recorded on the brainstorm row as `route: specify` or `route: writing-plans`. A route of
+# `specify` is an answered question: the seam is not a stop and the generic NEXT below takes over. This ASK stays as the
+# fail-closed fallback: no valid single route token, a damaged record, or a recorded route the pending rows do not follow.
+# s1_route prints `specify`, `writing-plans`, or nothing (no answer, or an answer that cannot be trusted).
+s1_route_value() {
+  local part tok="" n=0
+  [ -z "$malformed_row_report" ] || return 0
+  # The answer is read from the one brainstorm row; a stage name on more than one row is damage (the row is ambiguous).
+  [ "$(printf '%s\n' "$stage_table" | awk -F'|' '{ s = $2; gsub(/^[ \t]+|[ \t]+$/, "", s); if (s == "brainstorm") n++ } END { print n + 0 }')" = 1 ] || return 0
+  while IFS= read -r part; do
+    part="${part#"${part%%[![:space:]]*}"}"
+    part="${part%"${part##*[![:space:]]}"}"
+    case "$part" in
+      "route:"*) n=$((n + 1)); tok="$part" ;;
+    esac
+  done < <(printf '%s\n' "${mg_stage_note[brainstorm]:-}" | sed 's/; /\n/g')
+  [ "$n" = 1 ] || return 0
+  case "$tok" in
+    "route: specify"|"route: writing-plans") printf '%s' "${tok#route: }" ;;
+  esac
+}
+s1_why="specify next"
+[ "$next_stage" = "constitution" ] && s1_why="constitution, then specify, next"
+if [ "$next_status" = "pending" ] && [ "$last_done_stage" = "brainstorm" ] && { [ "$next_stage" = "specify" ] || { [ "$next_stage" = "constitution" ] && [ -n "${mg_stage_note[specify]+x}" ]; }; }; then
+  s1_route=$(s1_route_value)
+  if [ "$s1_route" != "specify" ]; then
+    s1_say=""
+    if [ "specify" = "$design_target" ] && ! mg_design_suppressed; then s1_say="$MG_DESIGN_LINE"; fi
+    [ -n "$s1_route" ] && s1_why="${s1_why}; route recorded in the brainstorm (${s1_route}) does not match the pending rows"
+    flow_next_line "ASK continue with Spec Kit specify or another path? | WHY Brainstorm-to-Specify Seam (S1): brainstorm complete, ${s1_why}" "$s1_say"
+    exit 0
+  fi
+fi
+
+# ============================================================
+# Wave A (F2, operator rulings 2 to 4): the approval gate before `NEXT build`, on EVERY plan route (the Spec Kit bridge,
+# Superpowers Only, the Full flow's writing-plans route), so the pre-approval seam does not depend on prose. It runs the
+# planning-end round and the check (reference/autonomy.md, "Pre-approval classes") on the plan:
+# - the round has a question pending (an older plan with no table gets ONE batched question), a damaged table, or the plan
+#   cannot be read: one ASK (stop id approval-pending, or the unreadable-plan ASK as the check prints it), never NEXT build;
+# - otherwise the build goes on: a declined row is an answer (the controller parks its tasks before each wave), and a blanket
+#   approval (`approved: all (<plan>)` on the isolate row) is named in the WHY, never silent.
+# pa_build_gate <plan path>: prints the ASK and returns 0 when the build must wait; returns 1 to go on (pa_gate_suffix is
+# then empty or the blanket notice for the WHY).
+# ============================================================
+pa_gate_suffix=""
+pa_build_gate() {
+  local plan rnd ck n shown_plan shown_rec label op_gap
+  pa_gate_suffix=""
+  flow_next_plan_parts "$1"
+  for plan in "${flow_next_parts[@]}"; do
+  label=""
+  [ "$plan" = "$1" ] || label="${plan##*/}: "
+  rnd=$(bash "$ad_script_path" --approval-round "$plan" --record "$flow_record_file" 2>/dev/null) || true
+  case "$rnd" in
+    ASK\ could\ not\ read\ the\ plan\ for\ the\ approval\ check:*) flow_next_line "$(printf '%s\n' "$rnd" | sed -n '1p')"; return 0 ;;
+  esac
+  ck=$(bash "$ad_script_path" --approval-check "$plan" --record "$flow_record_file" 2>/dev/null) || true
+  # The Opus allowance question holds the build only when Opus would be used: the check reports an Opus gap. With no Opus
+  # action in the plan, or one a blanket approval covers, an allowance never set is not asked here.
+  op_gap=$(grep -cE '^NOT-APPROVED (T[0-9]+|plan) opus' <<<"$ck" 2>/dev/null) || op_gap=0
+  n=$(printf '%s\n' "$rnd" | awk -v op="$op_gap" '/^ASK Opus allowance:/ && op + 0 == 0 { next } /^ASK / || /^NOTE the Pre-approvals table has a problem/ { n++ } END { print n + 0 }')
+  if [ "$n" -gt 0 ]; then
+    shown_plan=$(display_rel "$plan" | sed "s#//*#/#g"); shown_rec=$(display_rel "$flow_record_file")
+    flow_next_line "ASK approve the pending approvals of the plan before the build: $shown_plan | run the approval round now | stop? | WHY $n approval question(s) or table problem(s) are pending for the plan; run flow-next --approval-round $shown_plan --record $shown_rec, ask its questions in ONE AskUserQuestion call (every round offers approve every action in this plan), record the answers as its THEN lines say, then run flow-next again; an older plan with no Pre-approvals table gets this one batched round before the build"
+    return 0
+  fi
+  case "$ck" in
+    APPROVED-BLANKET*) pa_gate_suffix="${pa_gate_suffix}; $(printf '%s\n' "$ck" | sed -n '1p')" ;;
+  esac
+  # Opus tasks a numeric allowance covers (a plan with no Pre-approvals table) run unasked: name them too, never silent.
+  n=$(printf '%s\n' "$ck" | sed -n 's/^COVERED-BY-ALLOWANCE \(T[0-9][0-9]*\) .*$/\1/p' | awk '!seen[$0]++' | paste -sd, - | sed 's/,/, /g')
+  [ -z "$n" ] || pa_gate_suffix="${pa_gate_suffix}; ${label}covered by allowance: $n"
+  # Tasks the check names as not approved are parked by the controller before each wave: name them (one line, never silent).
+  n=$(printf '%s\n' "$ck" | sed -n 's/^NOT-APPROVED \(T[0-9][0-9]*\)[ :].*$/\1/p' | awk '!seen[$0]++' | paste -sd, - | sed 's/,/, /g')
+  [ -z "$n" ] || pa_gate_suffix="${pa_gate_suffix}; ${label}parked: $n"
+  done
+  return 1
+}
+
+# Check for Bridge Seam (S3c) — Sliceability and Coverage Gate (FR-029, FR-064)
+# When the bridge row is done and the next stage is 'build', pending or stalled: the gate is a
+# precondition, not an operator choice, so a stalled build is gated too. Keyed to the bridge row
+# being done, not to it being the last done row (flow-next-C3).
+if [ -n "$bridge_done" ] && [ "$next_stage" = "build" ]; then
+  # The gate reads tasks.md and the plan from the feature dir, so here it must exist (normal mode otherwise
+  # accepts a feature-dir that does not exist yet; see the argument validation above).
+  if [ ! -d "$feature_dir" ]; then
+    echo "feature-dir does not exist: $(display_rel "$feature_dir")" >&2
+    exit 1
+  fi
+  # Extract feature name from feature-dir (last path component)
+  feature_name=$(basename "$feature_dir")
+
+  # Resolve repo root from feature-dir (needed to read sdd_plan_path, when
+  # present).
+  repo_root=$(cd "$feature_dir" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) || repo_root=""
+  if [ -z "$repo_root" ]; then
+    # If git fails, try parent directory assumption (fallback for non-git or edge cases)
+    repo_root="$(cd "$feature_dir/../.." && pwd 2>/dev/null)" || repo_root="${HOME-$PWD}"
+  fi
+
+  # T017/T021 (Task 12): read sdd_plan_path from the flow record when
+  # present, instead of re-deriving the conventional path (Bridge Plan Path
+  # Persisted For Resume, FR-065; contracts/flow-record-schema.md). Absent
+  # -> derive the conventional path, no error, no ASK.
+  sdd_plan_path=$(flow_record_read_field "$fr054_frontmatter" "sdd_plan_path") || sdd_plan_path=""
+  sdd_plan_path=$(echo "$sdd_plan_path" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+  if [ -n "$sdd_plan_path" ]; then
+    # sdd_plan_path is repo-relative per the schema, unlike feature_dir
+    # (which the caller may pass as absolute or repo-relative).
+    plan_path="$repo_root/$sdd_plan_path"
+  else
+    # Construct conventional plan path
+    plan_path="$feature_dir/${feature_name}-sdd-plan.md"
+  fi
+
+  # Fail closed: if plan file missing, output ASK with gate failure. This is
+  # the same fail-closed path whether the plan_path above came from
+  # sdd_plan_path or was derived (controller ruling, Task 12).
+  if [ ! -f "$plan_path" ]; then
+    flow_next_line "ASK Sliceability and Coverage Gate not evaluated: re-run bridge | edit plan | proceed anyway | stop? | WHY not evaluated: unreadable $(display_rel "$plan_path")"
+    exit 0
+  fi
+
+  # The gate always uses the plugin's own task_id_pattern; no config file is read.
+  task_id_pattern="$flow_next_default_task_id_pattern"
+
+  # Convert ERE pattern to grep -E format
+  # Built-in pattern: - \\[[ Xx]\\] T[0-9]{3,}
+  # For open tasks, convert to: - \\[ \\] T[0-9]{3,}
+  # For all tasks: - \\[[[:space:]Xx]\\] T[0-9]{3,}
+
+  # Extract the ID portion of the pattern (everything after the checkbox part)
+  # Pattern format: - \\[[ Xx]\\] ID_PATTERN
+  # We need to extract ID_PATTERN
+  id_pattern=$(echo "$task_id_pattern" | sed 's/^.*\] //')
+
+  # Convert patterns for grep -E use (unescape for ERE)
+  open_pattern="^- \[ \] $id_pattern"
+  all_pattern="^- \[[[:space:]Xx]\] $id_pattern"
+
+  # Count task headings using vendor regex with fence toggle
+  # Pattern: flow_next_task_heading_re (shared with --plan-check, flow-next-C7)
+  flow_next_plan_parts "$plan_path"
+  K=$(awk -v task_re="$flow_next_task_heading_re" '
+    FNR == 1 { infence = 0 }
+    /^```/ { infence = !infence }
+    !infence && $0 ~ task_re { n++ }
+    END { print n+0 }
+  ' "${flow_next_parts[@]}" 2>/dev/null) || K=0
+
+  # Parse tasks from tasks.md using patterns from config
+  tasks_file="${feature_dir%/}/tasks.md"
+  open_tasks=""
+  all_tasks=""
+
+  # Fail closed (flow-next-C2): a missing or unreadable tasks.md, or one with no task lines,
+  # means there is nothing to compare the plan against. That is a gate failure, never a pass.
+  if [ ! -f "$tasks_file" ] || [ ! -r "$tasks_file" ]; then
+    flow_next_line "ASK Sliceability and Coverage Gate not evaluated: re-run bridge | edit plan | proceed anyway | stop? | WHY not evaluated: unreadable $(display_rel "$tasks_file")"
+    exit 0
+  fi
+
+  # Extract open task IDs - ONLY first token after checkbox (not all IDs on line)
+  open_tasks=$(grep -E "$open_pattern" "$tasks_file" 2>/dev/null | sed -E 's/^- \[[ ]\] (.+)$/\1/' | awk '{print $1}' | sort -u) || open_tasks=""
+  # Extract ALL task IDs (open and checked) - ONLY first token after checkbox
+  all_tasks=$(grep -E "$all_pattern" "$tasks_file" 2>/dev/null | sed -E 's/^- \[[[:space:]Xx]\] (.+)$/\1/' | awk '{print $1}' | sort -u) || all_tasks=""
+
+  if [ -z "$all_tasks" ]; then
+    flow_next_line "ASK Sliceability and Coverage Gate not evaluated: re-run bridge | edit plan | proceed anyway | stop? | WHY not evaluated: no task lines in $(display_rel "$tasks_file")"
+    exit 0
+  fi
+
+  # Extract task IDs from plan headings ONLY (outside fences) using awk with fence toggle
+  # Use same fence-aware approach as K counting: only extract IDs from heading lines
+  # A heading may name several IDs (e.g. "### Task 8: ... (T010, T011, T012)"),
+  # so every match on the line must be extracted, not just the first.
+  plan_task_ids=$(flow_next_plan_heading_ids "$id_pattern" "${flow_next_parts[@]}" 2>/dev/null | sort -u) || plan_task_ids=""
+
+  # Determine missing and extra IDs
+  missing_ids=""
+  extra_ids=""
+
+  # Find missing IDs (in open_tasks but not in plan_task_ids)
+  if [ -n "$open_tasks" ]; then
+    while IFS= read -r task_id; do
+      if ! grep -q "^${task_id}$" <<<"$plan_task_ids"; then
+        if [ -n "$missing_ids" ]; then
+          missing_ids="${missing_ids}, ${task_id}"
+        else
+          missing_ids="$task_id"
+        fi
+      fi
+    done <<< "$open_tasks"
+  fi
+
+  # Find extra IDs (in plan_task_ids but NOT in all_tasks at all - neither open nor checked)
+  if [ -n "$plan_task_ids" ]; then
+    while IFS= read -r task_id; do
+      # Check if this ID exists in all_tasks (open or checked)
+      if ! grep -q "^${task_id}$" <<<"$all_tasks"; then
+        # Not in tasks.md at all - it's extra
+        if [ -n "$extra_ids" ]; then
+          extra_ids="${extra_ids}, ${task_id}"
+        else
+          extra_ids="$task_id"
+        fi
+      fi
+    done <<< "$plan_task_ids"
+  fi
+
+  # Gate passes when K >= 1 and no missing/extra IDs
+  if [ "$K" -ge 1 ] && [ -z "$missing_ids" ] && [ -z "$extra_ids" ]; then
+    # The plan is approved by default (operator: no stage ends by asking). `plan-accepted:<sha>` on the bridge row Note
+    # (bridge.md), <sha> being the plan's blob hash, records the plan version whose summary was shown. A passed gate
+    # without a matching token says so in the WHY of NEXT build. Exact token match: split the Note on `;`, trim, compare equal.
+    # The Note cells of the `## Pre-approvals` table are blanked first: the approval answers are written there after
+    # acceptance and are not a changed plan. A token of the whole file, as recorded before, is accepted too.
+    pa_sha=$(for pa_part in "${flow_next_parts[@]}"; do
+      [ "${#flow_next_parts[@]}" -eq 1 ] || printf 'part %s\n' "${pa_part##*/}"
+      awk '
+      { line = $0; sub(/\r$/, "", line) }
+      line ~ /^[ \t]*```/ { infence = !infence; print; next }
+      !infence && line ~ /^#+[ \t]+Pre-approvals[ \t]*$/ { insec = 1; note = 0; hdr = 0; print; next }
+      !infence && line ~ /^#+[ \t]/ { insec = 0 }
+      insec && !infence && line ~ /^[ \t]*\|/ {
+        n = split($0, c, "|")
+        if (!hdr) { for (i = 2; i <= n; i++) { v = tolower(c[i]); gsub(/^[ \t]+|[ \t\r]+$/, "", v); if (v == "note") note = i }; hdr = 1 }
+        else if (note && note <= n && c[note] !~ /^[ \t]*:?-+:?[ \t]*$/) {
+          c[note] = ""; out = c[1]; for (i = 2; i <= n; i++) out = out "|" c[i]; print out; next
+        }
+      }
+      { print }' "$pa_part" 2>/dev/null
+    done | git hash-object --stdin 2>/dev/null) || pa_sha=""
+    # A whole-file token names one file, so it never accepts a split plan.
+    if [ "${#flow_next_parts[@]}" -eq 1 ]; then
+      pa_raw=$(git hash-object --no-filters -- "$plan_path" 2>/dev/null) || pa_raw=""
+    else
+      pa_raw="$pa_sha"
+    fi
+    pa_found=""; pa_bare=""; pa_old=""
+    while IFS= read -r pa_item; do
+      pa_item="${pa_item#"${pa_item%%[![:space:]]*}"}"; pa_item="${pa_item%"${pa_item##*[![:space:]]}"}"
+      case "$pa_item" in
+        plan-accepted) pa_bare=1 ;;
+        "plan-accepted:$pa_sha"|"plan-accepted:$pa_raw") [ -z "$pa_sha" ] || [ -z "$pa_raw" ] || pa_found=1 ;;
+        plan-accepted:*) pa_old="${pa_item#plan-accepted:}" ;;
+      esac
+    done < <(printf '%s\n' "${mg_stage_note[bridge]:-}" | tr ';' '\n')
+    if pa_build_gate "$plan_path"; then exit 0; fi
+    gp_why="Sliceability and Coverage Gate passed (K=$K)${pa_gate_suffix}$flow_next_skipped"
+    if [ -z "$pa_found" ]; then
+      if [ -n "$pa_old" ]; then pr_why="plan changed after acceptance (accepted ${pa_old:0:12}, now ${pa_sha:0:12})"
+      elif [ -n "$pa_bare" ]; then pr_why="plan-accepted carries no plan sha"
+      else pr_why="plan not yet accepted"; fi
+      gp_why="$gp_why; plan approved by default ($pr_why), nothing to ask: show the plan summary with its assumptions and costs, commit, then append plan-accepted:$pa_sha to the bridge row Note"
+    fi
+    if ! mg_build_suppressed; then
+      flow_next_say "$MG_BUILD_LINE" "$gp_why" build
+    else
+      flow_next_line "NEXT build | WHY $gp_why"
+    fi
+    exit 0
+  fi
+
+  # Gate fails - report missing and extra IDs
+  missing_text=""
+  extra_text=""
+
+  if [ -n "$missing_ids" ]; then
+    missing_text="missing: $missing_ids"
+  else
+    missing_text="missing: none"
+  fi
+
+  if [ -n "$extra_ids" ]; then
+    extra_text="extra: $extra_ids"
+  else
+    extra_text="extra: none"
+  fi
+
+  # 0.7.0 Task 4 (#27): the first failure re-runs the bridge once with the missing and extra IDs (NEXT bridge, logged on the
+  # bridge row); the second failure for the row, a damaged record or an unreadable registry asks. Never a pass: a failed
+  # gate is not followed by NEXT build on any path. The not-evaluated sites above (unreadable plan or tasks.md, no task
+  # lines) are another stop (gate-not-evaluated) and always ask.
+  gate_ask="ASK Sliceability and Coverage Gate failed: re-run bridge | edit plan | proceed anyway | stop? | WHY K=$K; $missing_text; $extra_text$flow_next_skipped"
+  flow_next_default_or_ask gate-failed bridge "re-run the bridge once" "gate failed with K=$K, $missing_text, $extra_text${flow_next_skipped/;/,}" "$gate_ask" bridge
+  exit 0
+fi
+
+# Recommend the next stage (first unfinished row in table order; see the parse above).
+if [ -n "$next_stage" ]; then
+  # Wave A (F2): the build of a plan that did not come through the bridge (Superpowers Only, the Full flow's writing-plans route)
+  # waits for the approval gate too. The plan is the record's sdd_plan_path, else the Artifact of the writing-plans row; a
+  # writing-plans row with neither names no plan the check can read, which is the check's own fail-closed ask.
+  nx_why="this stage needs to run"
+  if [ "$next_stage" = "build" ] || [ "$next_stage" = "executing-plans" ]; then
+    nx_repo=$(git -C "$flow_record_parent" rev-parse --show-toplevel 2>/dev/null) || nx_repo="$PWD"
+    [ -n "${repo_root:-}" ] || repo_root="$nx_repo"
+    nx_cand=$(flow_record_read_field "$fr054_frontmatter" "sdd_plan_path" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//') || nx_cand=""
+    [ -n "$nx_cand" ] || nx_cand="${mg_stage_artifact[writing-plans]:-}"
+    nx_plan=""
+    if [ -n "$nx_cand" ]; then
+      case "$nx_cand" in
+        /*) nx_plan="$nx_cand" ;;
+        *) nx_plan="$nx_repo/$nx_cand"; [ -f "$nx_plan" ] || { [ -f "$nx_cand" ] && nx_plan="$nx_cand"; } ;;
+      esac
+    elif [ -n "${mg_stage_note[writing-plans]+x}" ]; then
+      nx_plan="(no plan path: the writing-plans row has no Artifact and the record has no sdd_plan_path)"
+    fi
+    if [ -n "$nx_plan" ]; then
+      if pa_build_gate "$nx_plan"; then exit 0; fi
+      nx_why="${nx_why}${pa_gate_suffix}"
+    fi
+  fi
+  # Branch review F9: a fix that clears the CRITICAL never reaches a second critical-analyze call, so the commit check also runs here, when
+  # the owning stage has re-run and analyze is next with the token on its row.
+  if [ "$next_stage" = "analyze" ] && ad_commit_fix_ask analyze; then exit 0; fi
+  nx_say=""
+  if [ -n "$design_target" ] && [ "$next_stage" = "$design_target" ] && ! mg_design_suppressed; then
+    nx_say="$MG_DESIGN_LINE"
+  fi
+  if [ "$next_stage" = "build" ] && ! mg_build_suppressed; then
+    # The routing wording is true only when the bridge has written the plan's routing preamble (bridge row done).
+    if [ -n "$bridge_done" ]; then
+      nx_say="$MG_BUILD_LINE"
+    else
+      nx_say="$MG_BUILD_LINE_SDD_NATIVE"
+    fi
+  fi
+  if [ -n "$nx_say" ]; then
+    flow_next_say "$nx_say" "$nx_why" "$next_stage"
+  else
+    flow_next_line "NEXT $next_stage | WHY $nx_why"
+  fi
+  exit 0
+fi
+
+# Fallback: no unfinished row (0.7.0 Task 5, #29). A clean record prints its summary, EVERY row in table order, as one END
+# line and ends: no question. A damaged record must not look finished, so it still asks, with the same every-row listing:
+# a row with a bad Status or a skipped row with no Note (both are left out of the scan above), a duplicate stage row, a row
+# with no stage name, or a Stage Table with no rows. Per contract, exactly one line to stdout on exit 0.
+end_list=""; end_n=0; end_damaged=""
+declare -A end_seen=()
+while [ -n "$stage_table" ] && IFS='|' read -r sep stage status note artifact sep; do
+  stage=$(echo "$stage" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  status=$(echo "$status" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  note=$(echo "$note" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  end_flag=""
+  if [ -z "$stage" ]; then
+    stage="(no stage name)"; end_damaged=1
+  elif [ -n "${end_seen[$stage]+x}" ]; then
+    end_flag=" (duplicate row)"; end_damaged=1
+  fi
+  end_seen["$stage"]=1
+  case "$status" in
+    pending|running|done|skipped|stopped) : ;;
+    *) end_flag="${end_flag} (invalid Status)"; end_damaged=1 ;;
+  esac
+  if [ "$status" = "skipped" ] && [ -z "$note" ]; then end_flag="${end_flag} (no Note)"; end_damaged=1; fi
+  end_list="${end_list:+$end_list, }${stage}=${status}${end_flag}"
+  end_n=$((end_n + 1))
+done <<< "$stage_table"
+[ -z "$malformed_row_report" ] || end_damaged=1
+if [ "$end_n" = 0 ]; then
+  end_list="no rows in the Stage Table"; end_damaged=1
+fi
+if [ -n "$end_damaged" ]; then
+  flow_next_line "ASK what is the next step? | WHY no pending stage found, but the record is damaged: ${end_list}"
+else
+  flow_next_line "END record summary (${end_n} rows): ${end_list} | WHY no pending stage found; every row of the record is listed"
+fi
+exit 0

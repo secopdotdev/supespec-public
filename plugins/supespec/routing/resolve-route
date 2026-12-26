@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# resolve-route: print the agent, model and effort for one dispatch seat of a tiered plan task or one flow seat.
+# Usage: resolve-route TIER SEAT [--consumers N] [--boundary gate|security|irreversible] [--kind research|diagnosis] [--reason TEXT]
+#        resolve-route flow plan-check      (no flags: they apply to tier seats only)
+#        resolve-route table                            (prints one line per seat of the merged map, then the limits line)
+#        resolve-route limits                           (prints: max_parallel=<n> wait_cap_seconds=<n>)
+#        resolve-route map                              (prints the merged map as JSON, so no other tool implements a second merge)
+#   TIER  T1 | T2 | T3 | T4
+#   SEAT  start | review | round4 | root-cause
+#   KIND  absent = implementation; research or diagnosis start on the kind's own start seat; a kind's review and round4
+#         seats are used only when the kind defines them (then the review must be on a stronger model, or the same
+#         model at strictly higher effort, than the kind's start); otherwise the tier's seat applies.
+# Map (schema 2): routing/default-map.json beside this script, deep-merged per field under the OPTIONAL override
+# <git root of the working directory>/.supespec/routing-map.json (absent = the default map alone; a schema-1 override is
+# rejected). Every seat is an inline {agent, model, effort}; model and effort are map values, never part of a name.
+# Agents: supespec:<name> must exist as <plugin root>/agents/<name>.md; when it does not, the dispatch is Claude Code's
+# built-in general-purpose subagent pinned per call to the seat's own model and effort, with a "NOTE:" line and
+# fallback-for= on the route line (never silent). A bare name is an agent the user defines in <git root>/.claude/agents/
+# or ~/.claude/agents/ (exit 3 when not found); another plugin's scoped name is passed through unchecked.
+# --reason says why research runs above low effort: it ends the route: line and changes nothing else (log, never refuse).
+# Effort "unpinned" is an explicit decision to pass no effort: stdout omits the effort token (the route: line says effort=unpinned).
+# Output: on stdout "<agent> model=<model> effort=<effort>" (no effort token when unpinned; agent is general-purpose on a fallback); on stderr one
+# "route:" line for the ledger.
+# Exit: 0 = resolved; 2 = usage or map error; 3 = a bare agent is not found.
+set -uo pipefail
+
+die() { echo "resolve-route: $1" >&2; exit "${2:-2}"; }
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || die "cannot locate the script directory"
+default_map="$here/default-map.json"
+agents_dir="$here/../agents"
+
+REMOVED_PLAN_WRITER="error: the plan writer seat was removed in 0.4.0; the main session writes plans"
+USAGE="usage: resolve-route TIER SEAT [--consumers N] [--boundary gate|security|irreversible] [--kind research|diagnosis] [--reason TEXT] | resolve-route flow plan-check | resolve-route limits | resolve-route map | resolve-route table"
+[ $# -ge 1 ] || die "$USAGE"
+tier=$1; seat=${2-}
+case "$tier" in
+  limits|map|table) [ $# -eq 1 ] || die "'$tier' takes no arguments"; seat=""; shift ;;
+  *) [ $# -ge 2 ] || die "$USAGE"; shift 2 ;;
+esac
+consumers=0; boundary=""; kind=""; reason=""
+if [ "$tier" = flow ]; then
+  case "$seat" in
+    plan-check) ;;
+    plan-writer) echo "$REMOVED_PLAN_WRITER" >&2; exit 2 ;;
+    *) die "flow seat must be plan-check, got '$seat'" ;;
+  esac
+  [ $# -eq 0 ] || die "flags apply to tier seats only; 'flow $seat' takes none (got: $1)"
+fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --consumers) [[ "${2-}" =~ ^[0-9]{1,6}$ ]] || die "--consumers needs a whole number of at most six digits"; consumers=$2; shift 2 ;;
+    --boundary)
+      case "${2-}" in gate|security|irreversible) boundary=$2 ;; *) die "--boundary must be gate, security or irreversible" ;; esac
+      shift 2 ;;
+    --kind)
+      case "${2-}" in research|diagnosis) kind=$2 ;; *) die "--kind must be research or diagnosis" ;; esac
+      shift 2 ;;
+    --reason) reason=${2-}; shift; [ $# -eq 0 ] || shift ;;   # a missing text is no reason, never an error
+    *) die "unknown argument: $1" ;;
+  esac
+done
+case "$tier" in
+  limits|map|table|flow) ;;
+  T1|T2|T3|T4)
+    case "$seat" in
+      start|review|round4|root-cause) ;;
+      failed-review) die "the failed-review seat was removed: the re-check after a rebuild takes its seat from reference/review-protocol.md (Scoped re-review)" ;;
+      *) die "seat must be start, review, round4 or root-cause, got '$seat'" ;;
+    esac ;;
+  *) die "tier must be T1, T2, T3, T4, flow, limits, map or table, got '$tier'" ;;
+esac
+command -v jq >/dev/null 2>&1 || die "jq is required"
+[ -s "$default_map" ] || die "default map missing or empty: $default_map"
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+map_file=""; source="default"
+if [ -n "$repo_root" ] && [ -e "$repo_root/.supespec/routing-map.json" ]; then
+  map_file="$repo_root/.supespec/routing-map.json"
+  [ -s "$map_file" ] || die "routing map is empty: $map_file"
+  [ "$(jq -s 'length' "$map_file" 2>/dev/null)" = 1 ] || die "routing map must hold exactly one JSON document: $map_file"
+  jq -e 'type == "object"' "$map_file" >/dev/null 2>&1 || die "routing map is not a JSON object: $map_file"
+  source="project"
+  merged=$(jq -s '.[0] * .[1]' "$default_map" "$map_file") || die "cannot merge the routing map: $map_file"
+else
+  merged=$(jq '.' "$default_map" 2>/dev/null) || die "default map is not valid JSON: $default_map"
+  # A New Worktree does not carry an untracked map from the main checkout. Say so, never read that file. Only a main
+  # checkout whose git common dir is named .git is derived (bare repositories and submodules are left alone).
+  if [ -n "$repo_root" ]; then
+    common=$(git rev-parse --git-common-dir 2>/dev/null || true)
+    case "$common" in "") ;; /*) ;; *) common="$PWD/$common" ;; esac
+    if [ -n "$common" ] && common=$(cd "$common" 2>/dev/null && pwd -P) && [ "$(basename "$common")" = .git ]; then
+      main_root=$(dirname "$common"); here_root=$(cd "$repo_root" 2>/dev/null && pwd -P || true)
+      if [ -n "$here_root" ] && [ "$main_root" != "$here_root" ] && [ -e "$main_root/.supespec/routing-map.json" ]; then
+        echo "resolve-route: NOTE: $main_root/.supespec/routing-map.json exists in the main checkout but not in this worktree; using the default map. Commit it or copy it into the worktree." >&2
+      fi
+    fi
+  fi
+fi
+
+# A project map written before the failed-review seat was removed still loads: drop the seat and say so.
+if [ "$(jq -r '[.tiers[]? | objects | has("failed_review")] | any' <<<"$merged" 2>/dev/null)" = true ]; then
+  echo "resolve-route: NOTE: failed_review is no longer a seat; ignored (source: $source)" >&2
+  merged=$(jq '.tiers |= map_values(if type == "object" then del(.failed_review) else . end)' <<<"$merged") || die "cannot read the routing map"
+fi
+
+# A project map written for 0.3 may still set the removed plan-writer seat: say so, never dispatch on it.
+if [ "$(jq -r '(.flow // {}) | has("plan_writer")' <<<"$merged" 2>/dev/null)" = true ]; then
+  echo "$REMOVED_PLAN_WRITER" >&2; exit 2
+fi
+
+# Known keys only, schema 2, every seat complete and inline, every value a known one. An unknown key is an error,
+# never silently ignored.
+problem=$(jq -r '
+  def name_ok: type == "string" and test("^[a-z0-9][a-z0-9-]*(:[a-z0-9][a-z0-9-]*)?$");
+  def model_ok: IN("haiku","sonnet","opus");
+  def effort_ok: IN("low","medium","high","xhigh","max","unpinned");
+  def seat_problems($where; $agent_req):
+    if type != "object" then "\($where): must be an object {agent, model, effort}"
+    elif (keys - ["agent","model","effort"] | length) > 0 then "\($where): unknown key \(keys - ["agent","model","effort"] | first)"
+    elif (.agent | name_ok | not) then "\($where): agent is not an agent name"
+    elif (.model | model_ok | not) then "\($where): model must be haiku, sonnet or opus"
+    elif (.effort | effort_ok | not) then "\($where): effort must be low, medium, high, xhigh, max or unpinned"
+    else empty end;
+  def whole: type == "number" and . >= 1 and . == floor and (tojson | test("^[0-9]+$"));
+  [ (if .schema != 2 then "schema must be 2 (a schema-1 map is not supported)" else empty end),
+    (keys[] | select(IN("schema","limits","agents","opus_seats","tiers","kinds","flow") | not) | "unknown top-level key: \(.) (schema-2 shape: schema 2 with limits, agents, opus_seats, tiers, kinds and flow, each seat an inline {agent, model, effort}; a schema-1 map with a builtin object or string seats is not supported)"),
+    (if (.limits | type) != "object" then "limits must be an object" else
+      ((.limits | keys[] | select(IN("max_parallel","wait_cap_seconds") | not) | "limits unknown key: \(.)"),
+       (["max_parallel","wait_cap_seconds"][] as $k | select((.limits[$k] | whole) | not) | "limits.\($k) must be a whole number of at least 1"))
+    end),
+    (if (.agents | type) != "object" then "agents must be an object" else
+      (.agents | to_entries[] |
+        if (.key | test("^supespec:[a-z0-9][a-z0-9-]*$") | not) then "agents \(.key): not a supespec:<name> agent"
+        elif (.value | type) != "object" or (.value | keys) != ["effort","model"] then "agents \(.key): needs exactly model and effort"
+        elif (.value.model | model_ok | not) then "agents \(.key): model must be haiku, sonnet or opus"
+        elif (.value.effort | effort_ok | not) then "agents \(.key): effort must be low, medium, high, xhigh, max or unpinned"
+        else empty end)
+    end),
+    (if (.opus_seats | type) != "array" or ((.opus_seats // []) | map(type != "string") | any) then "opus_seats must be an array of seat keys" else empty end),
+    (if (.flow | type) != "object" then "flow must be an object" else
+      ((["plan_check"][] as $k | select(.flow[$k] == null) | "flow missing key: \($k)"),
+       (.flow | keys[] | select(IN("plan_check") | not) | "flow unknown key: \(.)"),
+       (.flow | to_entries[] | .key as $k | .value | seat_problems("flow \($k)"; true)))
+    end),
+    (if (.kinds | type) != "object" then "kinds must be an object" else
+      ((.kinds | keys[] | select(IN("research","diagnosis") | not) | "unknown kind: \(.)"),
+       (["research","diagnosis"][] as $k | .kinds[$k] as $row |
+         if ($row | type) != "object" then "kind \($k) missing" else
+           (($row | keys[] | select(IN("start","review","round4") | not) | "kind \($k) unknown key: \(.)"),
+            (if $row.start == null then "kind \($k) missing key: start" else empty end),
+            ($row | to_entries[] | .key as $s | .value | seat_problems("kind \($k) key \($s)"; true)))
+         end))
+    end),
+    (if (.tiers | type) != "object" then "tiers must be an object" else
+      ((.tiers | keys[] | select(test("^T[1-4]$") | not) | "unknown tier: \(.)"),
+       (["T1","T2","T3","T4"][] as $t | .tiers[$t] as $row |
+         if ($row | type) != "object" then "tier \($t) missing" else
+           ((["start","review","round4","root-cause"][] | select($row[.] == null) | "tier \($t) missing key: \(.)"),
+            ($row | keys[] | select(IN("start","review","round4","root-cause","review_consumers3","review_gate","review_risk") | not) | "tier \($t) unknown key: \(.)"),
+            ($row | to_entries[] | .key as $s | .value | seat_problems("tier \($t) key \($s)"; true)))
+         end))
+    end)
+  ] | first // empty' <<<"$merged") || die "cannot validate the routing map"
+[ -z "$problem" ] || die "$problem (source: $source)"
+
+case "$tier" in
+  limits) jq -r '"max_parallel=\(.limits.max_parallel | tojson) wait_cap_seconds=\(.limits.wait_cap_seconds | tojson)"' <<<"$merged"; exit 0 ;;
+  map) jq '.' <<<"$merged"; exit 0 ;;
+  table)
+    jq -r '((.tiers, .kinds) | to_entries[] | .key as $r | .value | to_entries[] | [$r, .key, .value]),
+           (.flow | to_entries[] | ["flow", (.key | gsub("_"; "-")), .value])
+           | "\(.[0]) \(.[1]) \(.[2].agent) model=\(.[2].model) effort=\(.[2].effort)"' <<<"$merged" | LC_ALL=C sort
+    jq -r '"max_parallel=\(.limits.max_parallel | tojson) wait_cap_seconds=\(.limits.wait_cap_seconds | tojson)"' <<<"$merged"
+    exit 0 ;;
+esac
+
+if [ "$tier" = flow ]; then
+  seatobj=$(jq -c --arg k "${seat//-/_}" '.flow[$k]' <<<"$merged"); where_desc="flow seat $seat"; lead="flow=$seat"
+else
+  seatobj=$(jq -c --arg t "$tier" --arg k "$seat" '.tiers[$t][$k]' <<<"$merged"); where_desc="tier $tier, seat $seat"; lead="tier=$tier seat=$seat"
+fi
+if [ "$tier" != flow ] && [ "$seat" = review ]; then
+  pick() { jq -c --arg t "$tier" --arg k "$1" '.tiers[$t][$k] // empty' <<<"$merged"; }
+  if [ "$consumers" -ge 3 ]; then a=$(pick review_consumers3); [ -n "$a" ] && seatobj=$a; fi
+  if [ "$boundary" = gate ]; then a=$(pick review_gate); [ -n "$a" ] && seatobj=$a; fi
+  if [ "$boundary" = security ] || [ "$boundary" = irreversible ]; then a=$(pick review_risk); [ -n "$a" ] && seatobj=$a; fi
+fi
+
+kindnote=""
+if [ "$tier" != flow ] && [ -n "$kind" ]; then
+  kindnote=" kind=$kind"
+  kseat=$(jq -c --arg k "$kind" --arg s "$seat" '.kinds[$k][$s] // empty' <<<"$merged")
+  # A --boundary review is a risk review: the kind's ordinary review seat never replaces the tier's gate or risk seat.
+  if [ -n "$kseat" ] && ! { [ "$seat" = review ] && [ -n "$boundary" ]; }; then
+    seatobj=$kseat
+    if [ "$seat" != start ]; then
+      kstart=$(jq -c --arg k "$kind" '.kinds[$k].start' <<<"$merged")
+      stronger=$(jq -n -r --argjson a "$kseat" --argjson b "$kstart" '
+        def mr: {"haiku":1,"sonnet":2,"opus":3}[.];
+        def er: {"low":1,"medium":2,"high":3,"xhigh":4,"max":5}[.] // 0;
+        if ($a.model | mr) > ($b.model | mr) then "yes"
+        elif ($a.model == $b.model) and ($a.effort | er) > 0 and ($b.effort | er) > 0 and ($a.effort | er) > ($b.effort | er) then "yes"
+        else "no" end')
+      [ "$stronger" = yes ] || die "kinds.$kind.$seat is not on a stronger model, or the same model at higher effort, than kinds.$kind.start (source: $source)"
+    fi
+  fi
+fi
+
+agent=$(jq -r '.agent' <<<"$seatobj"); model=$(jq -r '.model' <<<"$seatobj"); effort=$(jq -r '.effort' <<<"$seatobj")
+
+fm() {
+  awk -v k="$2" '
+    { sub(/\r$/, "") }
+    /^---[ \t]*$/ { c++; next }
+    c == 1 && index($0, k ":") == 1 {
+      v = $0; sub(/^[^:]*:[ \t]*/, "", v)
+      q = substr(v, 1, 1)
+      if (q == "\"" || q == "\047") {
+        rest = substr(v, 2); i = index(rest, q)
+        if (i > 0 && substr(rest, i + 1) ~ /^[ \t]*(#.*)?$/) { print substr(rest, 1, i - 1); exit }
+      }
+      sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v)
+      if (length(v) >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, length(v)) == "\"") || (substr(v, 1, 1) == "\047" && substr(v, length(v)) == "\047"))) v = substr(v, 2, length(v) - 2)
+      print v; exit
+    }' "$1" 2>/dev/null
+}
+found_in() { # the name: line must sit in the frontmatter
+  local f
+  for f in "$2"/*.md; do
+    [ -f "$f" ] || continue
+    [ "$(fm "$f" name)" = "$1" ] && { echo "$f"; return; }
+  done
+}
+
+[ -z "${CLAUDE_CODE_EFFORT_LEVEL-}" ] || echo "resolve-route: WARNING: CLAUDE_CODE_EFFORT_LEVEL=$CLAUDE_CODE_EFFORT_LEVEL overrides the effort every agent file pins" >&2
+
+out_agent=$agent; fallback=""
+case "$agent" in
+  supespec:*)
+    if [ ! -f "$agents_dir/${agent#supespec:}.md" ]; then
+      echo "resolve-route: NOTE: agent '$agent' has no file under the plugin's agents/ directory; using the built-in general-purpose subagent pinned to model=$model effort=$effort ($where_desc)" >&2
+      out_agent=general-purpose; fallback=" fallback-for=$agent"
+    fi ;;
+  *:*) ;;
+  *)
+    found=""
+    for d in ${repo_root:+"$repo_root/.claude/agents"} ${HOME+"$HOME/.claude/agents"}; do
+      [ -d "$d" ] || continue
+      found=$(found_in "$agent" "$d"); [ -n "$found" ] && break
+    done
+    [ -n "$found" ] || die "agent '$agent' not found ($where_desc, source: $source)" 3 ;;
+esac
+reasonnote=""
+if [ "$kind" = research ]; then
+  case "$effort" in
+    medium|high|xhigh|max)
+      reason=$(printf '%s' "$reason" | LC_ALL=C tr -d '[:cntrl:]"'\')
+      if [ -n "$reason" ]; then reasonnote=" reason=\"$reason\""; else reasonnote=" reason=none (research above low effort)"; fi ;;
+  esac
+fi
+echo "route: $lead agent=$out_agent model=$model effort=$effort source=$source$fallback$kindnote$reasonnote" >&2
+if [ "$effort" = unpinned ]; then
+  printf '%s model=%s\n' "$out_agent" "$model"   # no effort token: a dispatcher cannot pass effort: unpinned
+else
+  printf '%s model=%s effort=%s\n' "$out_agent" "$model" "$effort"
+fi

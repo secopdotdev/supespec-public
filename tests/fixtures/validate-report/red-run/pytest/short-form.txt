@@ -1,0 +1,17 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_________________________________ test_lookup __________________________________
+
+    def test_lookup():
+>       assert lookup("k") == 3
+E       AssertionError: assert None == 3
+E        +  where None = lookup('k')
+
+t_assert.py:3: AssertionError
+----------------------------- Captured stdout call -----------------------------
+ERROR could not reach cache
+------------------------------ Captured log call -------------------------------
+ERROR    svc:a.py:4 lookup failed for k
+=========================== short test summary info ============================
+FAILED t_assert.py::test_lookup
+1 failed in 0.03s

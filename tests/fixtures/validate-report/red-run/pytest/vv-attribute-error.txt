@@ -1,0 +1,22 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.1.1, pluggy-1.6.0 -- /usr/bin/python3
+rootdir: /w
+plugins: anyio-4.14.1, mock-3.15.1, respx-0.23.1, xdist-3.8.0, asyncio-1.4.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 1 item
+
+t_a.py::test_attr_in_the_handler_for_a_known_key_after_retry_xxxxx FAILED [100%]
+
+=================================== FAILURES ===================================
+__________ test_attr_in_the_handler_for_a_known_key_after_retry_xxxxx __________
+
+    def test_attr_in_the_handler_for_a_known_key_after_retry_xxxxx():
+        import src.a as a
+>       a.nothing()
+        ^^^^^^^^^
+E       AttributeError: module 'src.a' has no attribute 'nothing'
+
+t_a.py:3: AttributeError
+=========================== short test summary info ============================
+FAILED t_a.py::test_attr_in_the_handler_for_a_known_key_after_retry_xxxxx - AttributeError: module 'src.a' has no attribute 'nothing'
+============================== 1 failed in 0.02s ===============================

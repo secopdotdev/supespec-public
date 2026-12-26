@@ -1,0 +1,2311 @@
+#!/usr/bin/env python3
+"""doctor: the Supespec health gate, run by the operator and by the release gate.
+
+Usage: python3 -I doctor [static] [--ci] [--strict] [--base REF] [--plugin-root DIR] [--project DIR]
+       python3 -I doctor audit-dispatch [--route LINE | --routes-file FILE] [--session-id ID] [TRANSCRIPT...]
+       python3 -I doctor listing [--plugin-root DIR] [--measure [--project DIR] [--write-ledger PATH]]
+       python3 -I doctor preamble [--plugin-root DIR] [--measure [--project DIR] [--out DIR] [--write-ledger PATH]]
+       python3 -I doctor live-dispatch [--plugin-root DIR] [--project DIR] [--out DIR]
+
+Subcommands: static (the default when none is named), then the runtime three:
+audit-dispatch (proves from subagent transcripts that each child ran on the model
+and effort it was routed to; a full model id matches its alias family; a missing
+output_config.effort fails), listing (a fresh `claude -p --plugin-dir` lists every
+shipped supespec: agent; prints the always-on listing cost as the measured token count
+stored in `reference/preamble-ledger.json`, and fails when the listing text no longer
+matches the ledger), preamble (checks the same ledger for the measured preamble of each
+shipped agent against its file hash; the shipped figures are always printed as the plugin
+baseline, measured in a neutral project under a config whose preamble-limiting settings the
+ledger names, never as this project's own:
+only `preamble --measure` prints figures it has just measured) and live-dispatch (each
+shipped agent dispatched once, by a sonnet low probe parent, with a per-call haiku low override, its report
+validated and its transcript audited; each run keeps its gate output and every report in a
+timestamped run directory under the project's scratch and prints that path). `listing --measure`
+and `preamble --measure` are the code that measures tokens: they read real token counts from
+`claude -p` runs (preamble --measure measures the current project) and write the ledger only when
+given `--write-ledger PATH`. The doctor never estimates a token count (no chars / 4). The static
+check `ledger-hashes` needs no tokens: it fails when the listing hash or any agent file hash differs
+from the ledger's. listing, preamble and live-dispatch exit 2 when `claude` is not on PATH.
+live-dispatch and the measuring runs FAIL, before any `claude` run, while CLAUDE_CODE_EFFORT_LEVEL or
+CLAUDE_CODE_SUBAGENT_MODEL_FORCE is set (each overrides every pinned dispatch), in the environment or in the
+`env` of the config dir's settings.json or of the project's .claude/settings.json or settings.local.json. Every `claude` run starts
+with the inherited `CLAUDE*` environment variables removed except those in KEEP_ENV (the config dir,
+the login, the gateway, proxy and client-certificate settings, the two override variables above,
+which FAIL first). Run `doctor <subcommand> --help`.
+
+doctor catches routing and policy drift. It surfaces every problem it finds and
+never passes one silently: a check that cannot run says so (an `ERROR` line when
+the cause is the environment), a check that does not apply to this run prints a
+SKIP line.
+
+Exit: 0 = no check failed (warnings allowed unless --strict); 1 = a gate failed,
+or a warning under --strict; 2 = usage or environment error (an ERROR line: a
+missing git or bash, a --base that is not a commit, a path outside a work tree;
+a crash also exits 2, never 0 and never 1).
+64 = `--write-ledger` to the shipped ledger refused: the measured project has a CLAUDE.md.
+
+Structure: each subcommand is one entry in SUBCOMMANDS, a triple of functions
+(add its arguments to its subparser, validate the parsed arguments, run it and
+return the exit code); `main` knows no subcommand by name. The runtime unit's
+`audit-dispatch`, `listing`, `preamble` and `live-dispatch` are four more entries.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_common():
+    # `python3 -I` leaves this directory off sys.path, so load the helper by path.
+    spec = importlib.util.spec_from_file_location("supespec_common", HERE / "supespec_common.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load supespec_common.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+common = _load_common()
+
+# ---------------------------------------------------------------- declared home reads
+# The only reads of ~/.claude in this file. They are diagnostic, and nothing is written.
+# (A project's own `.claude/agents/` is read by route-targets-exist; that is the repository, not the home.)
+CLAUDE_DIR_NAME = ".claude"
+GLOBAL_AGENTS_SHOWN = "~/.claude/agents/*.md"
+GLOBAL_SETTINGS_SHOWN = "~/.claude/settings.json"
+
+HOME_READS_NOTE = f"""\
+Reads outside the repository (declared; all are diagnostic and read-only, and
+no other check reads the home config):
+  audit-dispatch  with no TRANSCRIPT, lists the subagent transcripts of one session
+                  under the config dir ($CLAUDE_CONFIG_DIR, else ~/.claude/projects),
+                  found by CLAUDE_CODE_SESSION_ID; live-dispatch reads the same
+                  place for the children it starts
+  global-shadow   lists {GLOBAL_AGENTS_SHOWN}
+                  (a global agent sharing a shipped agent name warns)
+  env-override    reads the `env` object of {GLOBAL_SETTINGS_SHOWN} and of the project's
+                  .claude/settings.json and .claude/settings.local.json, besides the
+                  process environment, for CLAUDE_CODE_SUBAGENT_MODEL_FORCE and
+                  CLAUDE_CODE_EFFORT_LEVEL
+  preamble        --measure lists the CLAUDE.md files a child in the current project
+                  would load (the user and managed CLAUDE.md, the ones above the
+                  project, rules, the auto-memory index) and hashes them
+The directory is taken from HOME. The merged routing map is read only by running
+the plugin's own `resolve-route map`; doctor never merges a map itself.
+"""
+
+STATIC_CHECKS_NOTE = """\
+Checks (static):
+  route-targets-exist  every seat of the merged map resolves to an installed
+                       agent file under <plugin>/agents/ (a bare name: under
+                       <project>/.claude/agents/; another plugin's name is only
+                       warned about)  (gate with --ci, else warn)
+  map-policy           no Haiku above medium effort; every review seat is
+                       supespec:reviewer-sonnet, at Sonnet medium for review and
+                       review_consumers3 and Sonnet high for the others; Opus only on
+                       seats listed in opus_seats (default root-cause; the PASS line prints the list and its source,
+                       default or project); limits.max_parallel
+                       and limits.wait_cap_seconds are whole numbers of at least
+                       1, with no maximum  (gate)
+  global-shadow        a global agent shares a shipped agent name  (warn)
+  env-override         CLAUDE_CODE_SUBAGENT_MODEL_FORCE or CLAUDE_CODE_EFFORT_LEVEL
+                       is set, in the environment or the env of the global
+                       or the project's settings: it overrides every pinned dispatch  (gate;
+                       CLAUDE_CODE_SUBAGENT_MODEL, which only sets a default, is
+                       ignored)
+  ledger-hashes        the listing hash and every agent file hash equal the ones in
+                       <plugin>/reference/preamble-ledger.json, the ledger's own bytes,
+                       lines and preamble sums agree, and its rows are the agent files
+                       (gate; needs no claude and no tokens)
+  version-bumped       the <plugin> directory changed since REF but the plugin.json
+                       version did not go up  (gate with --base REF; without
+                       --base it prints a SKIP line; a --base that is not a
+                       commit, or no git, is an ERROR and exits 2)
+  orchkit-version      bin/orchkit --version prints `orchkit <plugin.json version>`
+                       (gate; SKIP when python3.15 and python3.14 are both
+                       absent from PATH, or the launcher is missing)
+"""
+
+# ---------------------------------------------------------------- results
+
+PASS, WARN, FAIL, SKIP, ERROR = "PASS", "WARN", "FAIL", "SKIP", "ERROR"
+# ERROR is a problem with the environment or the arguments (no git, a bad --base, no bash): exit 2, not a gate failure.
+
+
+class Report:
+    """Collects `LEVEL check: detail` lines and prints them as they arrive."""
+
+    def __init__(self, log: Path | None = None):
+        self.counts = {PASS: 0, WARN: 0, FAIL: 0, SKIP: 0, ERROR: 0}
+        self.log = log  # when set, every printed line is also appended to this file
+
+    def say(self, text: str, stream=None) -> None:
+        print(text, file=stream or sys.stdout)
+        if self.log is not None:
+            try:
+                with open(self.log, "a", encoding="utf-8") as fh:
+                    fh.write(text + "\n")
+            except OSError as exc:
+                print(f"NOTE: cannot write {self.log}: {exc}", file=sys.stderr)
+
+    def add(self, level: str, check: str, detail: str) -> None:
+        self.counts[level] += 1
+        self.say(f"{level} {check}: {detail}", sys.stderr if level == ERROR else sys.stdout)
+
+    def summary(self, name: str, strict: bool) -> int:
+        c = self.counts
+        text = f"doctor {name}: {c[PASS]} pass, {c[WARN]} warn, {c[FAIL]} fail, {c[SKIP]} skip"
+        if c[ERROR]:
+            text += f", {c[ERROR]} error"
+        code = 1 if c[FAIL] else 0
+        if strict and c[WARN]:
+            text += " (strict: warnings count as failures)"
+            code = 1
+        if c[ERROR]:
+            text += " (environment error: exit 2)"
+            code = 2
+        self.say(text)
+        return code
+
+
+# ---------------------------------------------------------------- map-policy
+
+MODELS = ("haiku", "sonnet", "opus")
+EFFORT_RANK = {"low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
+EFFORTS = tuple(EFFORT_RANK) + ("unpinned",)
+REVIEW_AGENT = "supespec:reviewer-sonnet"
+LIMIT_KEYS = ("max_parallel", "wait_cap_seconds")
+
+
+def is_review_seat(key: str) -> bool:
+    return key == "review" or key.startswith("review_")
+
+
+def iter_seats(merged: dict):
+    """Yield (path, key, seat) for every tier, kind and flow seat of the merged map."""
+    for section in ("tiers", "kinds"):
+        rows = merged.get(section)
+        if not isinstance(rows, dict):
+            continue
+        for row_name, row in rows.items():
+            if not isinstance(row, dict):
+                continue
+            for key, seat in row.items():
+                yield f"{section}.{row_name}.{key}", key, seat, section
+    flow = merged.get("flow")
+    if isinstance(flow, dict):
+        for key, seat in flow.items():
+            yield f"flow.{key}", key, seat, "flow"
+
+
+def policy_problems(merged: dict) -> tuple[list[str], int]:
+    """Every map-policy violation of the merged map, and how many seats were read."""
+    problems: list[str] = []
+
+    opus_seats = merged.get("opus_seats")
+    if not isinstance(opus_seats, list) or not all(isinstance(s, str) for s in opus_seats):
+        problems.append("opus_seats must be a list of seat keys (the default holds root-cause)")
+        opus_set: set[str] = set()
+    else:
+        # A project override may add a seat here; the PASS line prints the list and its source so it is visible.
+        opus_set = set(opus_seats)
+        if "plan_writer" in opus_set:
+            problems.append("opus_seats lists plan_writer, a seat removed in 0.4.0 (the main session writes plans)")
+
+    # Defence in depth: `resolve-route map` already rejects a bad limit, so on a real map this reports through the
+    # unreadable-map failure first; the rule stays because the spec names it and a map from another source can reach it.
+    limits = merged.get("limits")
+    if not isinstance(limits, dict):
+        problems.append("limits must be an object with max_parallel and wait_cap_seconds")
+    else:
+        for key in LIMIT_KEYS:
+            value = limits.get(key)
+            if type(value) is not int or value < 1:
+                problems.append(f"limits.{key} must be a whole number of at least 1 (got {value!r})")
+
+    def judge(path: str, key: str, seat, kind_of_row: str) -> None:
+        if not isinstance(seat, dict):
+            problems.append(f"{path}: seat must be an object with model and effort (got {seat!r})")
+            return
+        model, effort = seat.get("model"), seat.get("effort")
+        if model not in MODELS or effort not in EFFORTS:
+            problems.append(f"{path}: model {model!r} or effort {effort!r} is not a known value")
+            return
+        if model == "haiku" and EFFORT_RANK.get(effort, 0) > EFFORT_RANK["medium"]:
+            problems.append(f"{path}: haiku-above-medium: Haiku at effort {effort} (no Haiku seat above medium)")
+        if kind_of_row == "agents":
+            return
+        if model == "opus" and key not in opus_set:
+            problems.append(f"{path}: opus-outside-opus-seats: Opus on seat {key!r}, which is not in opus_seats")
+        if kind_of_row in ("tiers", "kinds") and is_review_seat(key):
+            want = "medium" if key in ("review", "review_consumers3") else "high"
+            if seat.get("agent") != REVIEW_AGENT or model != "sonnet" or effort != want:
+                problems.append(
+                    f"{path}: review-seat-not-sonnet-{want}: review seat must be {REVIEW_AGENT} at sonnet {want}"
+                    f" (got agent {seat.get('agent')!r}, {model} {effort})"
+                )
+
+    count = 0
+    for path, key, seat, section in iter_seats(merged):
+        count += 1
+        judge(path, key, seat, section)
+    tiers = merged.get("tiers")
+    if isinstance(tiers, dict):
+        for tier, row in tiers.items():
+            for key in ("review_gate", "review_risk"):
+                if isinstance(row, dict) and key not in row:
+                    problems.append(f"tiers.{tier}.{key}: missing, so a --boundary review falls back to the medium review seat")
+    agents = merged.get("agents")
+    if isinstance(agents, dict):
+        for name, seat in agents.items():
+            judge(f"agents.{name}", name, seat, "agents")
+    if count == 0:
+        problems.append("map has no seats (tiers, kinds and flow hold none)")
+    return problems, count
+
+
+def check_map_policy(ctx, rep: Report) -> None:
+    if ctx.map_error is not None:
+        rep.add(ctx.map_error_level, "map-policy", f"cannot read the merged map, so policy is unchecked: {ctx.map_error}")
+        return
+    problems, count = policy_problems(ctx.merged)
+    for p in problems:
+        rep.add(FAIL, "map-policy", p)
+    if not problems:
+        listed = ", ".join(ctx.merged["opus_seats"])
+        rep.add(
+            PASS,
+            "map-policy",
+            f"{count} seats within live policy; opus_seats=[{listed}] (source: {ctx.map_source}); limits are whole numbers of at least 1",
+        )
+
+
+# ---------------------------------------------------------------- route-targets-exist
+
+AGENT_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def check_route_targets(ctx, rep: Report) -> None:
+    if ctx.map_error is not None:
+        rep.add(ctx.map_error_level, "route-targets-exist", f"cannot read the merged map, so seats are unchecked: {ctx.map_error}")
+        return
+    missing_level = FAIL if ctx.ci else WARN
+    agents_dir = ctx.plugin_root / "agents"
+    issues = 0
+    checked = 0
+    for path, _key, seat, _section in iter_seats(ctx.merged):
+        if not isinstance(seat, dict):
+            continue  # map-policy reports a malformed seat
+        agent = seat.get("agent")
+        if not isinstance(agent, str) or not agent:
+            issues += 1
+            rep.add(missing_level, "route-targets-exist", f"{path}: seat names no agent")
+            continue
+        if ":" in agent and not agent.startswith("supespec:"):
+            issues += 1
+            rep.add(WARN, "route-targets-exist", f"{path}: agent {agent!r} belongs to another plugin; doctor does not resolve it")
+            continue
+        if not agent.startswith("supespec:"):
+            # A bare name is a project agent: look for <project>/.claude/agents/<name>.md (no home read).
+            checked += 1
+            if AGENT_NAME.match(agent) and (ctx.project_root / CLAUDE_DIR_NAME / "agents" / f"{agent}.md").is_file():
+                continue
+            issues += 1
+            rep.add(missing_level, "route-targets-exist", f"{path}: bare agent {agent!r} has no file {CLAUDE_DIR_NAME}/agents/{agent}.md under {ctx.project_root}")
+            continue
+        checked += 1
+        name = agent.split(":", 1)[1]
+        if not AGENT_NAME.match(name) or not (agents_dir / f"{name}.md").is_file():
+            issues += 1
+            rep.add(missing_level, "route-targets-exist", f"{path}: agent {agent} has no file {agents_dir / (name + '.md')}")
+    if not issues:
+        rep.add(PASS, "route-targets-exist", f"{checked} seats resolve to installed agent files")
+
+
+# ---------------------------------------------------------------- global-shadow
+
+
+def shipped_agent_names(agents_dir: Path) -> set[str]:
+    names: set[str] = set()
+    if not agents_dir.is_dir():
+        return names
+    for f in sorted(agents_dir.glob("*.md")):
+        names.add(f.stem)
+        names |= frontmatter_name(f)
+    return names
+
+
+def frontmatter_name(path: Path) -> set[str]:
+    try:
+        fm, _body = common.parse_frontmatter(common.read_text(path))
+    except common.SupespecError:
+        return set()
+    return {fm["name"]} if fm.get("name") else set()
+
+
+def check_global_shadow(ctx, rep: Report) -> None:
+    gdir = ctx.home / CLAUDE_DIR_NAME / "agents"
+    if not gdir.is_dir():
+        rep.add(PASS, "global-shadow", f"no {GLOBAL_AGENTS_SHOWN} directory, so nothing shadows a shipped agent")
+        return
+    shipped = shipped_agent_names(ctx.plugin_root / "agents")
+    try:
+        files = sorted(gdir.glob("*.md"))
+    except OSError as exc:
+        rep.add(WARN, "global-shadow", f"cannot list {GLOBAL_AGENTS_SHOWN}: {exc}")
+        return
+    hits = 0
+    for f in files:
+        names = {f.stem} | frontmatter_name(f)
+        for shared in sorted(names & shipped):
+            hits += 1
+            rep.add(WARN, "global-shadow", f"~/.claude/agents/{f.name} shares the shipped agent name {shared}")
+    if not hits:
+        rep.add(PASS, "global-shadow", f"{len(files)} global agents, none shares a shipped agent name")
+
+
+# ---------------------------------------------------------------- env-override
+
+# The two variables that override every pinned dispatch. A run with either set would prove the override, not the routing.
+OVERRIDE_VARS = {
+    "CLAUDE_CODE_EFFORT_LEVEL": "it overrides the effort of every pinned dispatch, so the routed efforts do not apply",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "it overrides the model of every pinned dispatch, so the routed models do not apply",
+}
+# CLAUDE_CODE_SUBAGENT_MODEL only sets a default that the per-call model and the frontmatter beat, so doctor ignores it.
+
+
+def _is_set(value) -> bool:
+    return value is not None and str(value).strip() != ""
+
+
+def env_override_hits(settings_envs, environ=None) -> list[str]:
+    """One sentence per override variable that is set, in the process environment or in a settings `env` object.
+    `settings_envs` is a list of (the file's name as shown, its env dict or None)."""
+    source = os.environ if environ is None else environ
+    hits = []
+    for var, reason in OVERRIDE_VARS.items():
+        if _is_set(source.get(var)):
+            hits.append(f"{var} is set in the environment: {reason}")
+        for shown, env in settings_envs:
+            if isinstance(env, dict) and _is_set(env.get(var)):
+                hits.append(f"{var} is set in the env of {shown}: {reason}")
+    return hits
+
+
+def read_settings_env(settings: Path):
+    """The `env` object of a settings file, or None when the file is absent, unreadable or has none."""
+    try:
+        doc = json.loads(settings.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    env = doc.get("env") if isinstance(doc, dict) else None
+    return env if isinstance(env, dict) else None
+
+
+PROJECT_SETTINGS = ("settings.json", "settings.local.json")
+
+
+def project_settings_envs(*projects: Path) -> list[tuple[str, dict | None]]:
+    """The `env` of the project's `.claude/settings.json` and `.claude/settings.local.json`, for each given directory (each once)."""
+    out, seen = [], set()
+    for project in projects:
+        for name in PROJECT_SETTINGS:
+            path = project / CLAUDE_DIR_NAME / name
+            if path not in seen:
+                seen.add(path)
+                out.append((str(path), read_settings_env(path)))
+    return out
+
+
+def check_env_override(ctx, rep: Report) -> None:
+    unchecked = 0
+    settings = ctx.home / CLAUDE_DIR_NAME / "settings.json"
+    env_block = None
+    try:
+        raw = settings.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw = None
+    except (OSError, UnicodeDecodeError) as exc:
+        unchecked += 1
+        rep.add(WARN, "env-override", f"cannot read {GLOBAL_SETTINGS_SHOWN}: {exc}")
+        raw = None
+    if raw is not None:
+        try:
+            doc = json.loads(raw)
+        except ValueError as exc:
+            doc = None
+            unchecked += 1
+            rep.add(WARN, "env-override", f"{GLOBAL_SETTINGS_SHOWN} is not valid JSON, so its env block is unchecked: {exc}")
+        else:
+            if not isinstance(doc, dict):
+                unchecked += 1
+                rep.add(WARN, "env-override", f"{GLOBAL_SETTINGS_SHOWN} is not a JSON object, so its env block is unchecked")
+            else:
+                env_block = doc.get("env")
+                if env_block is not None and not isinstance(env_block, dict):
+                    unchecked += 1
+                    rep.add(WARN, "env-override", f"the env entry of {GLOBAL_SETTINGS_SHOWN} is not an object, so it is unchecked")
+                    env_block = None
+    hits = env_override_hits([(GLOBAL_SETTINGS_SHOWN, env_block), *project_settings_envs(ctx.project, ctx.project_root)])
+    for hit in hits:
+        rep.add(FAIL, "env-override", hit)
+    if not hits and not unchecked:
+        rep.add(PASS, "env-override", "neither CLAUDE_CODE_EFFORT_LEVEL nor CLAUDE_CODE_SUBAGENT_MODEL_FORCE is set")
+
+
+# ---------------------------------------------------------------- version-bumped
+
+VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.+-]*)?$")
+
+
+def git_in(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=60)
+
+
+def parse_version(text, where: str):
+    if not isinstance(text, str) or not VERSION.match(text):
+        raise common.SupespecError(f"{where} version {text!r} is not MAJOR.MINOR.PATCH")
+    return tuple(int(p) for p in VERSION.match(text).groups())
+
+
+def version_in(raw: str, where: str):
+    try:
+        doc = json.loads(raw)
+    except ValueError as exc:
+        raise common.SupespecError(f"{where} is not valid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise common.SupespecError(f"{where} is not a JSON object")
+    return doc.get("version")
+
+
+def check_version_bumped(ctx, rep: Report) -> None:
+    check = "version-bumped"
+    if ctx.base is None:
+        rep.add(SKIP, check, "no --base REF given, so the plugin.json version is not compared (the release gate passes --base)")
+        return
+    root, ref = ctx.plugin_root, ctx.base
+    try:
+        if git_in(root, "rev-parse", "--is-inside-work-tree").returncode != 0:
+            rep.add(ERROR, check, f"{root} is not inside a git work tree, so {ref} cannot be compared")
+            return
+        if git_in(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode != 0:
+            rep.add(ERROR, check, f"{ref} is not a commit in this repository (a shallow clone may lack it: fetch it)")
+            return
+        # The whole plugin directory: a template, script, routing or skill change reaches users only through a new version too.
+        changed = git_in(root, "diff", "--name-only", ref, "--", ".")
+        untracked = git_in(root, "ls-files", "--others", "--exclude-standard", "--", ".")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        rep.add(ERROR, check, f"git could not run: {exc}")
+        return
+    if changed.returncode != 0 or untracked.returncode != 0:
+        rep.add(ERROR, check, f"git could not list plugin changes since {ref}: {(changed.stderr or untracked.stderr).strip()}")
+        return
+    paths = [p for p in (changed.stdout + untracked.stdout).splitlines() if p.strip()]
+    if not paths:
+        rep.add(PASS, check, f"the plugin directory is unchanged since {ref}, so no version bump is due")
+        return
+    manifest = ".claude-plugin/plugin.json"
+    try:
+        new_raw = common.read_text(root / manifest)
+        new_text = version_in(new_raw, manifest)
+        new = parse_version(new_text, f"working {manifest}")
+        if git_in(root, "ls-tree", "--name-only", ref, "--", manifest).stdout.strip():
+            shown = git_in(root, "show", f"{ref}:./{manifest}")
+            if shown.returncode != 0:
+                raise common.SupespecError(f"cannot read {manifest} at {ref}: {shown.stderr.strip()}")
+            old_text = version_in(shown.stdout, f"{manifest} at {ref}")
+            old = parse_version(old_text, f"{manifest} at {ref}")
+        else:
+            rep.add(PASS, check, f"{manifest} does not exist at {ref}; version {new_text} is new")
+            return
+    except common.SupespecError as exc:
+        rep.add(FAIL, check, f"the plugin directory changed since {ref} ({len(paths)} path(s)) and the version cannot be compared: {exc}")
+        return
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        rep.add(ERROR, check, f"git could not run: {exc}")
+        return
+    if new > old:
+        rep.add(PASS, check, f"the plugin directory changed since {ref} and the version went {old_text} to {new_text}")
+    else:
+        rep.add(FAIL, check, f"the plugin directory changed since {ref} ({len(paths)} path(s), e.g. {paths[0]}) but the version is {new_text}, not above {old_text}")
+
+
+ORCHKIT_PYTHONS = ("python3.15", "python3.14")  # the launcher's interpreters, in its order
+
+
+def check_orchkit_version(ctx, rep: Report) -> None:
+    """`bin/orchkit --version` must print `orchkit <plugin.json version>`; SKIP without Python 3.14+ or the launcher."""
+    check = "orchkit-version"
+    launcher = ctx.plugin_root / "bin" / "orchkit"
+    if not launcher.is_file():
+        if (ctx.plugin_root / "orchkit").is_dir():
+            rep.add(FAIL, check, f"the plugin ships the orchkit package but {launcher} (bin/orchkit) is missing, so the toolkit cannot run")
+        else:
+            rep.add(SKIP, check, f"{launcher} does not exist and there is no orchkit package, so the bundled toolkit is not checked")
+        return
+    if not any(shutil.which(py) for py in ORCHKIT_PYTHONS):
+        rep.add(SKIP, check, "neither python3.15 nor python3.14 is on PATH, so orchkit cannot run (it needs Python 3.14 or newer)")
+        return
+    manifest = ".claude-plugin/plugin.json"
+    try:
+        expected = version_in(common.read_text(ctx.plugin_root / manifest), manifest)
+    except (OSError, common.SupespecError) as exc:
+        rep.add(FAIL, check, f"cannot read the plugin version to compare with: {exc}")
+        return
+    try:
+        proc = subprocess.run(["bash", str(launcher), "--version"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        rep.add(FAIL, check, f"bin/orchkit --version could not run: {exc}")
+        return
+    shown = proc.stdout.strip()
+    if proc.returncode == 0 and shown == f"orchkit {expected}":
+        rep.add(PASS, check, shown)
+    else:
+        rep.add(FAIL, check, f"bin/orchkit --version exited {proc.returncode} and printed {shown or proc.stderr.strip()!r}; expected orchkit {expected}")
+
+
+# ---------------------------------------------------------------- static
+
+def check_ledger_hashes(ctx, rep: Report) -> None:
+    ledger_hashes_check(ctx, rep)  # defined with the ledger code below, which this section precedes
+
+
+STATIC_CHECKS = (
+    ("route-targets-exist", check_route_targets),
+    ("map-policy", check_map_policy),
+    ("global-shadow", check_global_shadow),
+    ("env-override", check_env_override),
+    ("ledger-hashes", check_ledger_hashes),
+    ("version-bumped", check_version_bumped),
+    ("orchkit-version", check_orchkit_version),
+)
+
+
+class Context:
+    """What the static checks share: paths, flags, and the merged map read once."""
+
+    def __init__(self, args):
+        self.plugin_root = Path(args.plugin_root).resolve() if args.plugin_root else common.plugin_root()
+        self.project = Path(args.project).resolve() if args.project else Path.cwd()
+        self.home = Path(os.path.expanduser("~"))
+        self.ci = args.ci
+        self.strict = args.strict
+        self.base = args.base
+        self.project_root = self._project_root()
+        self.merged = None
+        self.map_error = None
+        self.map_error_level = FAIL  # ERROR when bash or the resolver cannot run at all
+        self.map_source = "unknown"
+        resolver = self.plugin_root / "routing" / "resolve-route"
+        if shutil.which("bash") is None:
+            self.map_error, self.map_error_level = "bash is not on PATH, so resolve-route cannot run", ERROR
+        elif not resolver.is_file():
+            self.map_error, self.map_error_level = f"the resolver {resolver} does not exist", ERROR
+        else:
+            try:
+                self.merged = common.load_merged_map(resolver=resolver, cwd=self.project)
+            except common.SupespecError as exc:
+                self.map_error = str(exc)
+                if str(exc).startswith("cannot run "):  # the helper's wording for an OSError or a timeout
+                    self.map_error_level = ERROR
+        if self.merged is not None:
+            self.map_source = self._map_source(resolver)
+
+    def _project_root(self) -> Path:
+        try:
+            top = git_in(self.project, "rev-parse", "--show-toplevel")
+        except (OSError, subprocess.TimeoutExpired):
+            return self.project
+        return Path(top.stdout.strip()) if top.returncode == 0 and top.stdout.strip() else self.project
+
+    def _map_source(self, resolver: Path) -> str:
+        """`default` or `project`, as the resolver itself reports it on a `route:` line (no second merge here)."""
+        try:
+            proc = subprocess.run(
+                ["bash", str(resolver), "T1", "start"], capture_output=True, text=True, cwd=str(self.project), timeout=30
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return "unknown"
+        found = re.search(r"\bsource=(\w+)", proc.stderr)
+        return found.group(1) if proc.returncode == 0 and found else "unknown"
+
+
+def add_static_arguments(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--ci", action="store_true", help="route-targets-exist fails (not warns) on a missing agent file")
+    sub.add_argument("--strict", action="store_true", help="every warning also exits 1")
+    sub.add_argument("--base", metavar="REF", help="git ref for version-bumped (gate); without it that check prints SKIP")
+    sub.add_argument("--plugin-root", metavar="DIR", help="plugin directory to check (default: the plugin holding this script)")
+    sub.add_argument("--project", metavar="DIR", help="directory the project routing override is looked up from (default: the current directory)")
+
+
+def run_static(args) -> int:
+    ctx = Context(args)
+    rep = Report()
+    for _name, fn in STATIC_CHECKS:
+        fn(ctx, rep)
+    return rep.summary("static", args.strict)
+
+
+def validate_static_arguments(parser: argparse.ArgumentParser, args) -> None:
+    """Usage errors for `static`: exit 2 through argparse."""
+    if args.plugin_root and not Path(args.plugin_root).is_dir():
+        parser.error(f"--plugin-root {args.plugin_root} is not a directory")
+    if args.project and not Path(args.project).is_dir():
+        parser.error(f"--project {args.project} is not a directory")
+
+
+# ---------------------------------------------------------------- runtime: shared parts
+# The three runtime subcommands prove what ran, so they read what the harness
+# recorded (subagent transcripts) or run `claude` itself (the stub in the tests).
+
+FAMILIES = ("haiku", "sonnet", "opus")
+SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
+CONFIG_ENV = "CLAUDE_CONFIG_DIR"
+SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+ROUTE_MODEL = re.compile(r"(?:^|\s)model=(\S+)")
+ROUTE_EFFORT = re.compile(r"(?:^|\s)effort=(\S+)")
+SUPESPEC_NAME = re.compile(r"supespec:[a-z0-9][a-z0-9-]*")
+SYNTHETIC_MODEL = "<synthetic>"
+META_ROUTE_SOURCE = "meta (self-reported)"  # the dispatcher wrote the meta file, so comparing with it is not external
+
+
+def model_family(model) -> str | None:
+    """haiku, sonnet or opus for an alias or a full model id (`claude-sonnet-5-5` is sonnet); None when not exactly one."""
+    if not isinstance(model, str):
+        return None
+    found = [f for f in FAMILIES if f in model.lower()]
+    return found[0] if len(found) == 1 else None
+
+
+class Route:
+    """What a dispatch was routed to: a model (alias or id) and an effort, or None when the route left effort unpinned."""
+
+    def __init__(self, model: str, effort: str | None, source: str):
+        self.model, self.effort, self.source = model, effort, source
+
+    def shown(self) -> str:
+        return f"{self.model}/{self.effort or 'unpinned'}"
+
+
+def parse_route(text: str, source: str) -> Route | None:
+    """A `resolve-route` stdout line (`<agent> model=<m> effort=<e>`) or its `route:` ledger line; None when it names no model."""
+    found = ROUTE_MODEL.search(text or "")
+    if not found:
+        return None
+    effort = ROUTE_EFFORT.search(text)
+    value = effort.group(1) if effort else None
+    return Route(found.group(1), None if value in (None, "unpinned") else value, source)
+
+
+def config_dir(home: Path) -> Path:
+    override = os.environ.get(CONFIG_ENV, "").strip()
+    return Path(override) if override else home / CLAUDE_DIR_NAME
+
+
+def session_transcripts(cfg: Path, session_id: str) -> list[Path]:
+    """The subagent transcripts of one session: <config dir>/projects/<project>/<session>/subagents/*.jsonl."""
+    return sorted(cfg.glob(f"projects/*/{session_id}/subagents/*.jsonl"))
+
+
+def read_transcript(path: Path) -> dict:
+    """Pull the proof out of one transcript (JSON Lines): every `message.model` of an assistant turn, every `output_config.effort`.
+
+    Real shape: a `type: assistant` line carries `message.model` (a full id); the request that carried the effort is a
+    line (type `api-request-blob`) holding `message.output_config.effort`. The assistant lines also carry a top-level
+    `effort`; that is not read, because the audit is about what the request was sent with.
+    """
+    models: list[str] = []
+    efforts: list[str] = []
+    bad = 0
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                bad += 1
+                continue
+            if not isinstance(obj, dict):
+                bad += 1
+                continue
+            message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            if obj.get("type") == "assistant":
+                model = message.get("model")
+                if model != SYNTHETIC_MODEL:
+                    models.append(model if isinstance(model, str) else "")
+            for holder in (message, obj):
+                config = holder.get("output_config")
+                if isinstance(config, dict):
+                    effort = config.get("effort")
+                    efforts.append(effort if isinstance(effort, str) else "")
+    return {"models": models, "efforts": efforts, "bad_lines": bad}
+
+
+def read_meta(path: Path) -> dict:
+    try:
+        doc = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def audit_transcript(path: Path, route: Route) -> tuple[list[str], str, int]:
+    """(problems, a one-line account of what ran, count of unparseable lines) for one transcript against its route."""
+    seen = read_transcript(path)
+    problems: list[str] = []
+    models, efforts = seen["models"], seen["efforts"]
+    want_family = model_family(route.model)
+    if not models:
+        problems.append("no assistant turn records message.model, so the model that ran is unproven")
+    elif "" in models:
+        problems.append("an assistant turn records no message.model, so the model that ran is unproven")
+    if want_family is None:
+        problems.append(f"the route's model {route.model!r} is not a haiku, sonnet or opus alias or id")
+    else:
+        wrong = sorted({m for m in models if m and model_family(m) != want_family})
+        if wrong:
+            problems.append(f"ran on {', '.join(wrong)} but the route says model={route.model}")
+    if not efforts or all(e == "" for e in efforts):
+        problems.append("no output_config.effort recorded, so the effort that ran is unproven")
+    else:
+        if "" in efforts:
+            problems.append("a request records output_config without an effort")
+        if route.effort is not None:
+            wrong_efforts = sorted({e for e in efforts if e and e != route.effort})
+            if wrong_efforts:
+                problems.append(f"output_config.effort is {', '.join(wrong_efforts)} but the route says effort={route.effort}")
+    if seen["bad_lines"]:
+        # Fail closed: a line that cannot be read may be the one that names another model or effort.
+        problems.append(f"{seen['bad_lines']} line(s) are not JSON and were not read, so the transcript is not proven in full")
+    ran = sorted({m for m in models if m}) or ["no model recorded"]
+    got = sorted({e for e in efforts if e}) or ["none recorded"]
+    account = f"ran on {', '.join(ran)} at effort {', '.join(got)}"
+    return problems, account, seen["bad_lines"]
+
+
+# ---------------------------------------------------------------- audit-dispatch
+
+AUDIT = "audit-dispatch"
+
+
+def parse_routes_file(path: Path) -> dict[str, Route]:
+    """`<transcript path or file stem> <resolve-route line>` per line; blank lines and `#` lines are skipped."""
+    routes: dict[str, Route] = {}
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        route = parse_route(parts[1], "routes-file") if len(parts) == 2 else None
+        if route is None:
+            raise ValueError(f"{path} line {number} is not `<transcript> <route line with model=...>`: {line[:60]!r}")
+        routes[parts[0]] = route
+    return routes
+
+
+def collect_transcripts(paths) -> list[Path]:
+    files: list[Path] = []
+    for p in paths:
+        p = Path(p)
+        files.extend(sorted(p.rglob("*.jsonl")) if p.is_dir() else [p])
+    return files
+
+
+def add_audit_arguments(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("transcripts", nargs="*", metavar="TRANSCRIPT", help="a subagent transcript (.jsonl), or a directory searched for them")
+    sub.add_argument("--route", metavar="LINE", help="the resolve-route line every transcript is compared with (`<agent> model=<m> effort=<e>`)")
+    sub.add_argument("--routes-file", metavar="FILE", help="one `<transcript path or file stem> <route line>` per line; beats --route")
+    sub.add_argument("--session-id", metavar="ID", help=f"with no TRANSCRIPT: the session whose subagent transcripts are found under the config dir (default: ${SESSION_ENV})")
+    sub.add_argument("--strict", action="store_true", help="every warning also exits 1")
+    sub.add_argument("--ci", action="store_true", help="the release gate: require --route or --routes-file and never fall back to the self-reported .meta.json")
+
+
+def validate_audit_arguments(parser: argparse.ArgumentParser, args) -> None:
+    args.flag_route = None
+    if args.route is not None:
+        args.flag_route = parse_route(args.route, "--route")
+        if args.flag_route is None:
+            parser.error(f"--route {args.route!r} names no model=<m>: pass a resolve-route line such as `supespec:x model=sonnet effort=high`")
+    args.file_routes = {}
+    if args.routes_file:
+        try:
+            args.file_routes = parse_routes_file(Path(args.routes_file))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            parser.error(f"--routes-file: {exc}")
+    if args.ci and not (args.flag_route or args.file_routes):
+        parser.error("--ci needs --route or --routes-file: the .meta.json beside a transcript is what the dispatcher reported, not an external route")
+    args.session = args.session_id if args.session_id is not None else os.environ.get(SESSION_ENV, "").strip()
+    if args.session and not SESSION_ID.match(args.session):
+        parser.error(f"session id {args.session!r} is not a plain id (letters, digits, dot, dash, underscore)")
+    for p in args.transcripts:
+        if not Path(p).exists():
+            parser.error(f"{p} does not exist")
+    args.files = collect_transcripts(args.transcripts)
+    if args.transcripts and not args.files:
+        parser.error("the given directories hold no .jsonl transcripts")
+    if not args.transcripts and not args.session:
+        parser.error(f"name a transcript, or set {SESSION_ENV} (or pass --session-id) so the session's subagent transcripts are found under the config dir")
+
+
+def route_for(path: Path, args) -> Route | None:
+    resolved = str(path.resolve())
+    for key, route in args.file_routes.items():
+        if key in (str(path), path.name, path.stem) or str(Path(key).resolve()) == resolved:
+            return route
+    if args.flag_route is not None:
+        return args.flag_route
+    if args.ci:
+        return None
+    meta = read_meta(path)
+    model = meta.get("model")
+    if isinstance(model, str) and model:
+        effort = meta.get("effort")
+        return Route(model, effort if isinstance(effort, str) and effort not in ("", "unpinned") else None, META_ROUTE_SOURCE)
+    return None
+
+
+def run_audit(args) -> int:
+    rep = Report()
+    files = args.files
+    if not args.transcripts:
+        cfg = config_dir(Path(os.path.expanduser("~")))
+        files = session_transcripts(cfg, args.session)
+        if not files:
+            rep.add(ERROR, AUDIT, f"no subagent transcript for session {args.session} under {cfg}/projects/*/{args.session}/subagents/, so nothing is proven")
+            return rep.summary(AUDIT, args.strict)
+    for path in files:
+        label = path.stem
+        route = route_for(path, args)
+        if route is None:
+            rep.add(FAIL, AUDIT, f"{label}: no route line to compare with (pass --route or --routes-file{'; --ci never reads the .meta.json' if args.ci else ', or keep the .meta.json beside the transcript'})")
+            continue
+        try:
+            problems, account, _bad = audit_transcript(path, route)
+        except OSError as exc:
+            rep.add(ERROR, AUDIT, f"{label}: cannot read {path}: {exc}")
+            continue
+        if problems:
+            rep.add(FAIL, AUDIT, f"{label}: {'; '.join(problems)} ({account}; route-source={route.source})")
+        else:
+            rep.add(PASS, AUDIT, f"{label}: {account}, as routed ({route.shown()}; route-source={route.source})")
+    return rep.summary(AUDIT, args.strict)
+
+
+# ---------------------------------------------------------------- listing and live-dispatch (both run `claude`)
+
+LISTING = "listing"
+LIVE = "live-dispatch"
+LIVE_MODEL, LIVE_EFFORT = "haiku", "low"  # the child's per-call override: the route every child is audited against
+PARENT_MODEL, PARENT_EFFORT = "sonnet", "low"  # the probe parent that makes the Agent call; a weaker parent dropped `effort` from it
+LIVE_OUT_DEFAULT = ".scratch/live-dispatch"  # each run writes a timestamped directory under it
+GATE_OUTPUT_FILE = "gate-output.txt"
+DEFAULT_TIMEOUT = 300
+
+LISTING_PROMPT = (
+    "List every subagent type available to you whose name starts with `supespec:`. "
+    "Print one full name per line and nothing else. Do not call any tool."
+)
+
+# ---- the measured preamble ledger (written only by `--measure --write-ledger`, never by hand)
+PREAMBLE = "preamble"
+LEDGER_FILE = "reference/preamble-ledger.json"
+LEDGER_SCHEMA = 3  # 3 adds figures_sha256, the hash over every recorded token figure
+MEASURE_BRIEF = "Reply with the word ok. Do nothing else."
+MEASURE_OUT_DEFAULT = ".scratch/preamble-measure"
+MARKETPLACE = "supespec"
+CONTROL_COPIES = 10  # the brief repeated this many times in one control dispatch; the token difference gives the brief's own cost (20 until the measuring parent began copying 21)
+CONTROL_PLUGIN = "abl"  # directory name of the scratch control plugin, so its agent types read `abl:<name>`
+CONTROL_BARE, CONTROL_MD = "t-r", "c-md"  # the same Read-only agent with omitClaudeMd true and false
+CONTROL_BODY = "Reply ok."
+CONTROL_TOOLS_PREFIX = "t-n"  # the per-tool controls: the same body with each distinct tool set a shipped agent declares, named t-n1, t-n2, ...
+CONTROL_AGENT = """\
+---
+name: {name}
+description: "Ablation agent."
+tools: {tools}
+model: haiku
+effort: low
+omitClaudeMd: {omit}
+---
+""" + CONTROL_BODY + "\n"
+
+MEASURE_PROMPT = """\
+Preamble measurement of shipped agents. Make one Agent tool call for each call block below, one at a time, in the order listed, \
+each in the foreground (set run_in_background to false), waiting for each to finish before the next call. Never run two at once. \
+For each call pass exactly the model, the effort and the prompt written in its block (the prompt is the rest of its last line after `prompt (verbatim): `), and a `description` of a few words (the Agent tool requires one). \
+Make no other tool call. When every call has returned, reply with the word done.
+{blocks}"""
+MEASURE_BLOCK = "\nsubagent_type: {agent}\nmodel: {model}\neffort: {effort}\nprompt (verbatim): {brief}"
+
+LIVE_PROMPT = """\
+Live-dispatch smoke test of one shipped agent. Make exactly one Agent tool call and no other tool call.
+Dispatch it in the foreground: set run_in_background to false and wait for the agent to finish; never run it in the background.
+subagent_type: supespec:{name}
+model: {model}
+effort: {effort}
+report path: {report}
+brief (copy these lines into the Agent call's prompt verbatim): This is a dispatch smoke test, not real work. Change nothing in any repository and write no file but the report. \
+Copy your own report template and fill it so that validate-report exits 0: put the words "smoke test" only in free-text fields; choose a legal value for every typed field \
+(Status DONE, Cause proven, Commit none, Route as a resolve-route line, Exit 0, option lists reduced to one option, every Evidence block starting with a `$ <command>` line). \
+Write the report to {report} (relative to your working directory; the last line of the report reads `Report: {report}`), \
+run validate-report on it until it exits 0, and reply with the report's own first line copied exactly (`Status: DONE`, `Status: DONE_WITH_CONCERNS`, `Status: BLOCKED` or `Status: NEEDS_CONTEXT`) and then the report path.
+{inputs}When the agent returns, reply with the agent's own final reply unchanged and nothing else."""
+
+
+# What an agent's input contract needs beyond the generic brief, named in its contract row's `probe_inputs` and written here as
+# brief lines. Keyed by the contract field, never by agent name: any agent whose row names a token gets the same lines.
+TODAY = datetime.date.today().isoformat()
+PROBE_INPUTS = {
+    "failed_attempt": "Source: smoke test; earlier attempt failed: synthetic failure invented for this smoke test, nothing really failed.\n"
+                      "Cause: smoke test; the earlier fix failed after root-cause analysis (synthetic).\n",
+    "date": f"Date: {TODAY}\n",
+    "question": "Question: smoke test, what is today's date?\n",
+    "reproduction": "Symptom: smoke test symptom (synthetic). Reproduction: run `true`, which exits 0.\n",
+    "worktree": "Worktree path: {project}\n",  # the executors stop with NEEDS_CONTEXT unless `pwd` equals it
+}
+
+
+# Not provable without a real dispatch; stated on every run so the release run surfaces them.
+UNVERIFIED_ASSUMPTIONS = (
+    f"a {LIVE_MODEL} child at effort {LIVE_EFFORT} records output_config.effort in its transcript (if it does not, the audit below fails that agent)",
+    "--permission-mode acceptEdits, with the plugin's permissions.example.json allow list passed as --allowedTools, lets the child copy its template and run validate-report under claude -p (a bare install with no allow list cannot run validate-report under -p at all)",
+    "the agentType a plugin agent records in its .meta.json is `supespec:<name>` or `<name>` (any other spelling fails that agent), and its requestShape there is `foreground` for a child dispatched with run_in_background false (any other value fails that agent)",
+)
+
+
+def add_claude_arguments(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--plugin-root", metavar="DIR", help="plugin directory to load with --plugin-dir (default: the plugin holding this script)")
+    sub.add_argument("--timeout", metavar="SECONDS", type=int, default=DEFAULT_TIMEOUT, help=f"limit for one claude call (default {DEFAULT_TIMEOUT})")
+    sub.add_argument("--strict", action="store_true", help="every warning also exits 1")
+
+
+def add_measure_arguments(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--measure", action="store_true", help="spend tokens: read the real token counts from `claude -p` runs instead of checking the ledger")
+    sub.add_argument("--write-ledger", metavar="PATH", help=f"with --measure, write the measured figures to this ledger file (the shipped one is <plugin>/{LEDGER_FILE}); nothing is written without it")
+    sub.add_argument("--project", metavar="DIR", help="with --measure, the directory every measuring claude run starts in (default: the current directory); its path and CLAUDE.md files are part of what is counted")
+
+
+def add_listing_arguments(sub: argparse.ArgumentParser) -> None:
+    add_claude_arguments(sub)
+    add_measure_arguments(sub)
+
+
+def add_preamble_arguments(sub: argparse.ArgumentParser) -> None:
+    add_claude_arguments(sub)
+    add_measure_arguments(sub)
+    sub.add_argument("--out", metavar="DIR", help=f"with --measure, the directory for the scratch control plugin (default: <project>/{MEASURE_OUT_DEFAULT}/<UTC timestamp>); its path is printed")
+
+
+def validate_measure_arguments(parser: argparse.ArgumentParser, args) -> None:
+    validate_claude_arguments(parser, args)
+    if args.write_ledger and not args.measure:
+        parser.error("--write-ledger needs --measure: only a measuring run has figures to write")
+    if args.project and not args.measure:
+        parser.error("--project needs --measure: only a measuring run starts claude")
+    if args.project and not Path(args.project).is_dir():
+        parser.error(f"--project {args.project} is not a directory")
+    args.project_dir = Path(args.project).resolve() if args.project else Path.cwd()
+    args.ledger_out = Path(args.write_ledger).resolve() if args.write_ledger else None
+    refuse_shipped_ledger_from_a_project(args)
+
+
+EXIT_LEDGER_REFUSED = 64  # sysexits EX_USAGE: the arguments are well formed but this combination is refused
+
+
+def project_claude_md(project: Path) -> Path | None:
+    """The first project CLAUDE.md (`CLAUDE.md` or `.claude/CLAUDE.md`) in `project` or any ancestor, as claude loads them.
+    HOME and everything above it is global, not project: when HOME is an ancestor the walk stops before it; a project outside HOME is walked to the filesystem root."""
+    home = Path(os.path.expanduser("~")).resolve()
+    for d in (project, *project.parents):
+        if d == home:
+            break
+        for name in ("CLAUDE.md", Path(".claude") / "CLAUDE.md"):
+            if (d / name).is_file():
+                return d / name
+    return None
+
+
+def refuse_shipped_ledger_from_a_project(args) -> None:
+    """A measurement made in a project with a CLAUDE.md is not neutral, so it must not become the shipped ledger."""
+    if not args.ledger_out:
+        return
+    shipped = {(runtime_plugin_root(args) / LEDGER_FILE).resolve(), (common.plugin_root() / LEDGER_FILE).resolve()}  # the --plugin-root ledger and the doctor's own
+    if args.ledger_out not in shipped:
+        return
+    found = project_claude_md(args.project_dir)
+    if found is None:
+        return
+    print(f"doctor: refusing --write-ledger to the shipped ledger {args.ledger_out}: the project {args.project_dir} has {found}, "
+          "so the figures would not be a neutral project's. Run it from a neutral repo (one with no CLAUDE.md), "
+          "or pass --project DIR for one.", file=sys.stderr)
+    sys.exit(EXIT_LEDGER_REFUSED)
+
+
+def validate_preamble_arguments(parser: argparse.ArgumentParser, args) -> None:
+    validate_measure_arguments(parser, args)
+    if args.out and not args.measure:
+        parser.error("--out needs --measure: only a measuring run writes a control plugin")
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = Path(args.out) if args.out else Path(MEASURE_OUT_DEFAULT) / stamp
+    args.out_dir = (out_dir if out_dir.is_absolute() else args.project_dir / out_dir).resolve()
+
+
+def add_live_arguments(sub: argparse.ArgumentParser) -> None:
+    add_claude_arguments(sub)
+    sub.add_argument("--project", metavar="DIR", help="the directory claude runs in; each report path is repo-relative to it (default: the current directory)")
+    sub.add_argument("--out", metavar="DIR", help=f"the run directory: each agent's report and {GATE_OUTPUT_FILE} are written here, inside the project (default: <project>/{LIVE_OUT_DEFAULT}/<UTC timestamp>); its path is printed")
+
+
+def validate_live_arguments(parser: argparse.ArgumentParser, args) -> None:
+    validate_claude_arguments(parser, args)
+    if args.project and not Path(args.project).is_dir():
+        parser.error(f"--project {args.project} is not a directory")
+    args.project_dir = Path(args.project).resolve() if args.project else Path.cwd()
+    # A report names its own path repo-relative on its last line, so it must sit inside the project claude runs in.
+    out_dir = Path(args.out) if args.out else Path(LIVE_OUT_DEFAULT) / datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = (out_dir if out_dir.is_absolute() else args.project_dir / out_dir).resolve()
+    try:
+        out_dir.relative_to(args.project_dir)
+    except ValueError:
+        parser.error(f"--out {args.out} is outside the project {args.project_dir}; a report path must be repo-relative")
+    args.out_dir = out_dir
+
+
+def validate_claude_arguments(parser: argparse.ArgumentParser, args) -> None:
+    if args.plugin_root and not Path(args.plugin_root).is_dir():
+        parser.error(f"--plugin-root {args.plugin_root} is not a directory")
+    if args.timeout < 1:
+        parser.error("--timeout must be at least 1")
+
+
+def runtime_plugin_root(args) -> Path:
+    return Path(args.plugin_root).resolve() if args.plugin_root else common.plugin_root()
+
+
+def find_claude(rep: Report, check: str) -> str | None:
+    exe = shutil.which("claude")
+    if exe is None:
+        rep.add(ERROR, check, "`claude` is not on PATH, so this runtime check cannot run")
+    return exe
+
+
+# A `claude -p` the doctor starts must not inherit the session it runs in: the CLAUDE* variables of the calling
+# Claude Code session (its session id, entrypoint, socket, pid, context cap, ...) change what the child run does and
+# what a measurement counts. Every variable whose name starts with CLAUDE is removed EXCEPT these, which say where the
+# config lives, how the run logs in and how it reaches the network, plus the two override variables (a run with either
+# set FAILs before it starts, see OVERRIDE_VARS, so they never reach claude):
+KEEP_ENV = (
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_OAUTH_CLIENT_ID", "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+    "CLAUDE_CODE_GATEWAY_TOKEN", "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY", "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_CERT_STORE",
+    "CLAUDE_CODE_HTTPS_PROXY", "CLAUDE_CODE_HTTP_PROXY", "CLAUDE_CODE_PROXY_URL", "CLAUDE_CODE_PROXY_AUTHENTICATE",
+    "CLAUDE_CODE_PROXY_RESOLVES_HOSTS", "CLAUDE_CODE_ENABLE_PROXY_AUTH_HELPER", "CLAUDE_CODE_PROXY_AUTH_HELPER_TTL_MS",
+    "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+)
+KEEP_ENV_PREFIXES = ("CLAUDE_CODE_USE_",)  # CLAUDE_CODE_USE_BEDROCK, _VERTEX, _FOUNDRY: which provider the login is for
+KEEP_ENV_PATTERN = re.compile(r"^CLAUDE_CODE_SKIP_[A-Z]+_AUTH$")  # CLAUDE_CODE_SKIP_BEDROCK_AUTH and its siblings: gateway setups
+
+
+def scrubbed_env(environ=None) -> dict[str, str]:
+    """The environment for a `claude` run: every variable that starts with CLAUDE removed, except those kept above."""
+    source = os.environ if environ is None else environ
+    return {
+        k: v for k, v in source.items()
+        if not k.upper().startswith("CLAUDE") or k in KEEP_ENV or k.startswith(KEEP_ENV_PREFIXES) or KEEP_ENV_PATTERN.match(k)
+    }
+
+
+def run_claude(argv: list[str], timeout: int, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, cwd=cwd, env=scrubbed_env())
+
+
+def tail(text: str, limit: int = 160) -> str:
+    text = " ".join((text or "").split())
+    return text[-limit:]
+
+
+def first_line(text: str) -> str:
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    return lines[0] if lines else ""
+
+
+def shipped_agents(root: Path) -> list[Path]:
+    return sorted((root / "agents").glob("*.md"))
+
+
+def listing_entry(path: Path) -> str:
+    """The exact line one agent adds to the always-on listing, newline included: `- supespec:<name>: <description> (Tools: <tools>)`.
+
+    The harness prints `(Tools: *)` for an agent with no `tools` key. The line matches the real listing text byte for byte
+    (checked against the 9 lines captured from a real session in tests/fixtures/real-listing-lines.txt).
+    """
+    try:
+        fm, _body = common.parse_frontmatter(common.read_text(path))
+    except common.SupespecError:
+        fm = {}
+    tools = fm.get("tools")
+    return f"- supespec:{path.stem}: {fm.get('description', '')}" + (f" (Tools: {tools})" if tools else " (Tools: *)") + "\n"
+
+
+def listing_text(root: Path) -> str:
+    """The text the plugin adds to a parent session's agent listing: every shipped agent's line, in file order."""
+    return "".join(listing_entry(p) for p in shipped_agents(root))
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def remeasure_command(sub: str, root: Path) -> str:
+    """The command that rewrites the ledger this root's checks read (the shipped one, inside the plugin folder)."""
+    command = f"python3 -I {Path(__file__).resolve()} {sub} --measure --write-ledger {root / LEDGER_FILE}"
+    if sub == PREAMBLE:  # the shipped figures are the plugin baseline, so they are measured in a neutral repo under the normal config
+        command += " (from a neutral repo: an empty git repo outside any project, under your normal config, with every agent set to omitClaudeMd; see the README)"
+    return command
+
+
+def ledger_figures_digest(doc: dict) -> str:
+    """The hash over every figure the ledger records: first_request_tokens and preamble_tokens per role, brief_tokens, claude_md_tokens,
+    listing.tokens and listing.bytes. A hand edit of any one of them, or of all the figures a row's arithmetic ties together, changes it."""
+    def part(value, key):
+        return value.get(key) if isinstance(value, dict) else None
+    roles = doc.get("roles") if isinstance(doc.get("roles"), dict) else {}
+    figures = {
+        "brief_tokens": doc.get("brief_tokens"),
+        "claude_md_tokens": part(doc.get("claude_md_tokens"), "tokens"),
+        "listing_tokens": part(doc.get("listing"), "tokens"),
+        "listing_bytes": part(doc.get("listing"), "bytes"),
+        "roles": {name: [part(row, "first_request_tokens"), part(row, "preamble_tokens")] for name, row in sorted(roles.items())},
+    }
+    return sha256_text(json.dumps(figures, sort_keys=True, separators=(",", ":")))
+
+
+def ledger_figures_problem(doc: dict) -> str | None:
+    """Why the recorded figures cannot be trusted (no figures_sha256, or one that is not the figures' hash), else None. Needs no tokens."""
+    recorded = doc.get("figures_sha256")
+    if not isinstance(recorded, str):
+        return "the ledger records no figures_sha256"
+    if recorded != ledger_figures_digest(doc):
+        return "the ledger's recorded figures do not hash to its figures_sha256; a figure was edited by hand"
+    return None
+
+
+def ledger_listing_problem(doc) -> str | None:
+    """Why the listing part of a ledger cannot be trusted (wrong shape, wrong schema), else None."""
+    if not isinstance(doc, dict) or doc.get("schema") != LEDGER_SCHEMA:
+        return f"the ledger is not a schema {LEDGER_SCHEMA} object"
+    listing = doc.get("listing")
+    if not (isinstance(listing, dict) and isinstance(listing.get("text_sha256"), str) and is_count(listing.get("tokens"))
+            and is_count(listing.get("bytes")) and is_count(listing.get("lines"))):
+        return "the ledger's listing block lacks text_sha256, bytes, lines or tokens"
+    return None
+
+
+def ledger_roles_problem(doc) -> str | None:
+    """Why the preamble part of a ledger cannot be trusted, else None (the listing part is judged by ledger_listing_problem)."""
+    if not is_count(doc.get("brief_tokens")):
+        return "the ledger records no brief_tokens"
+    claude_md = doc.get("claude_md_tokens")
+    if not (isinstance(claude_md, dict) and is_count(claude_md.get("tokens"))):
+        return "the ledger records no claude_md_tokens"
+    context = doc.get("context")
+    if not (isinstance(context, dict) and is_count(context.get("cwd_chars")) and is_count(context.get("plugin_root_chars"))
+            and isinstance(context.get("config_dir_kind"), str)
+            and isinstance(context.get("claude_md_sha256"), list) and all(isinstance(h, str) for h in context["claude_md_sha256"])
+            and isinstance(context.get("measuring_config", {}), dict)):
+        return "the ledger records no measuring context (cwd_chars, plugin_root_chars, config_dir_kind, claude_md_sha256)"
+    roles = doc.get("roles")
+    if not isinstance(roles, dict):
+        return "the ledger records no roles"
+    for name, row in roles.items():
+        if not (isinstance(row, dict) and isinstance(row.get("file_sha256"), str) and is_count(row.get("preamble_tokens"))
+                and is_count(row.get("first_request_tokens")) and isinstance(row.get("omit_claude_md"), bool)):
+            return f"the ledger row for {name} lacks file_sha256, omit_claude_md, first_request_tokens or preamble_tokens"
+    return None
+
+
+def read_ledger(root: Path) -> tuple[dict | None, str | None]:
+    """(ledger, None) or (None, why not). Only the listing part is judged here; the roles part is judged by ledger_roles_problem."""
+    path = root / LEDGER_FILE
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"cannot read the preamble ledger {path}: {exc}"
+    problem = ledger_listing_problem(doc)
+    return (None, f"{path}: {problem}") if problem else (doc, None)
+
+
+def ledger_listing_hash_problem(doc: dict, text: str) -> str | None:
+    """No tokens needed: the freshly built listing text must hash to the ledger's, and the ledger's size figures must be its own text's."""
+    listing = doc["listing"]
+    if sha256_text(text) != listing["text_sha256"]:
+        return "listing text changed"
+    if listing["bytes"] != len(text.encode("utf-8")) or listing["lines"] != text.count("\n"):
+        return (f"the ledger records {listing['bytes']} bytes and {listing['lines']} lines for a listing text that has "
+                f"{len(text.encode('utf-8'))} bytes and {text.count(chr(10))} lines; it was edited by hand")
+    return None
+
+
+def ledger_role_problems(doc: dict, agents: list[Path]) -> list[tuple[str, str]]:
+    """(agent, what is wrong) for every agent file that differs from its ledger row, every file with no row and every row with no file.
+    Needs no tokens: file hashes, and the row's own arithmetic (preamble = first request minus the brief)."""
+    rows = doc["roles"]
+    out = []
+    for path in agents:
+        row = rows.get(path.stem)
+        if row is None:
+            out.append((path.stem, "no ledger row for this agent file"))
+        elif hashlib.sha256(path.read_bytes()).hexdigest() != row["file_sha256"]:
+            out.append((path.stem, "agent file changed since it was measured"))
+        elif row["preamble_tokens"] != row["first_request_tokens"] - doc["brief_tokens"]:
+            out.append((path.stem, f"its preamble_tokens {row['preamble_tokens']} is not first_request_tokens {row['first_request_tokens']} minus brief_tokens {doc['brief_tokens']}; it was edited by hand"))
+    for name in sorted(set(rows) - {p.stem for p in agents}):
+        out.append((name, "ledger row without an agent file"))
+    return out
+
+
+def ledger_hashes_check(ctx, rep: Report) -> None:
+    """Static check `ledger-hashes`: the shipped ledger still describes the shipped files. No claude, no tokens."""
+    root = ctx.plugin_root
+    check = "ledger-hashes"
+    fix = remeasure_command(PREAMBLE, root)
+    agents = shipped_agents(root)
+    ledger, problem = read_ledger(root)
+    problem = problem or (ledger_roles_problem(ledger) if ledger is not None else None)
+    if problem:
+        rep.add(FAIL, check, f"{problem}; run {fix}")
+        return
+    problems = []
+    listing_problem = ledger_listing_hash_problem(ledger, listing_text(root))
+    if listing_problem:
+        problems.append(f"{listing_problem}; run {fix}")
+    problems += [f"{name}: {why}; run {fix}" for name, why in ledger_role_problems(ledger, agents)]
+    figures_problem = ledger_figures_problem(ledger)  # after the specific problems, which name the row or the figure that was edited
+    if figures_problem:
+        problems.append(f"{figures_problem}; run {fix}")
+    if not agents:
+        problems.append(f"no shipped agent file under {root / 'agents'}, so nothing is covered by the ledger")
+    for message in problems:
+        rep.add(FAIL, check, message)
+    if not problems:
+        rep.add(PASS, check, f"the listing hash and all {len(agents)} agent file hashes equal the ledger's")
+
+
+# ---- the context a measurement was taken in, and the context a check runs in
+
+MEMORY_MANAGED = Path("/etc/claude-code/CLAUDE.md")
+# Every figure read from the shipped ledger prints under a label that names the context it was measured in, in every context:
+# nothing a check can see tells whether the current project and config would read the same, so it never says "measured" for them.
+# The config part names the preamble-limiting settings the measuring config dir carried (the ledger records their names and values).
+MEASURE_CONFIG_KEYS = ("includeGitInstructions", "skillListingBudgetFraction", "syncClaudeAiSkills", "skillOverrides")
+
+
+def measuring_config(cfg: Path) -> dict:
+    """The preamble-limiting settings (MEASURE_CONFIG_KEYS) a config dir's settings.json sets, by name and value; {} when it sets none."""
+    try:
+        doc = json.loads((cfg / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: doc[k] for k in MEASURE_CONFIG_KEYS if isinstance(doc, dict) and k in doc}
+
+
+def baseline_label(ledger: dict | None) -> str:
+    """`plugin baseline (neutral project, author's preamble-limiting settings: k=v, ...)`, or `... stock config)` when the ledger names none."""
+    context = (ledger or {}).get("context") if isinstance((ledger or {}).get("context"), dict) else {}
+    config = context.get("measuring_config") if isinstance(context.get("measuring_config"), dict) else {}
+    if not config:
+        return "plugin baseline (neutral project, stock config)"
+    shown = ", ".join(f"{k}={len(v)} entries" if isinstance(v, dict) else f"{k}={json.dumps(v)}" for k, v in config.items())
+    return f"plugin baseline (neutral project, author's preamble-limiting settings: {shown})"
+
+
+def memory_project(project: Path) -> Path:
+    """The directory Claude Code names the auto-memory folder after (docs, memory#storage-location: the path is derived from the git
+    repository, so every worktree and subdirectory of one repo shares one folder; outside git the project root is used).
+    Inside a repository whose common git dir is `<root>/.git`, that is `<root>`, the main checkout, for the root, its subdirectories,
+    and every linked worktree and its subdirectories. A submodule or a repository with a separate git dir has no `<root>/.git`
+    common dir; it is its own repository, so its own work-tree root. Outside git, or when git cannot answer, `project` itself."""
+    try:
+        done = git_in(project, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel")
+    except (OSError, subprocess.SubprocessError):
+        return project
+    paths = done.stdout.splitlines() if done.returncode == 0 else []
+    if len(paths) != 2:
+        return project
+    common, top = Path(paths[0]), Path(paths[1])
+    return common.parent if common.name == ".git" else top
+
+
+def memory_files(project: Path, cfg: Path) -> list[Path]:
+    """The instruction files a Claude Code session started in `project` loads into every child that does not set omitClaudeMd:
+    the managed and user CLAUDE.md, the CLAUDE.md, .claude/CLAUDE.md and CLAUDE.local.md of the project and every directory above
+    it, the rules files (project and user), and the auto-memory index of the project. Only files that exist; each file once."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(path: Path) -> None:
+        try:
+            real = path.resolve()
+            if path.is_file() and real not in seen:
+                seen.add(real)
+                found.append(path)
+        except OSError:
+            pass
+
+    add(MEMORY_MANAGED)
+    add(cfg / "CLAUDE.md")
+    for directory in (project, *project.parents):
+        add(directory / "CLAUDE.md")
+        add(directory / CLAUDE_DIR_NAME / "CLAUDE.md")
+        add(directory / "CLAUDE.local.md")
+        rules = directory / CLAUDE_DIR_NAME / "rules"
+        for rule in sorted(rules.rglob("*.md")) if rules.is_dir() else []:
+            add(rule)
+    rules = cfg / "rules"
+    for rule in sorted(rules.rglob("*.md")) if rules.is_dir() else []:
+        add(rule)
+    add(cfg / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(memory_project(project))) / "memory" / "MEMORY.md")
+    return found
+
+
+def config_dir_kind() -> str:
+    """`CLAUDE_CONFIG_DIR` when a config dir is named in the environment (a scratch or relocated one), else `home` (the default ~/.claude)."""
+    return CONFIG_ENV if os.environ.get(CONFIG_ENV, "").strip() else "home"
+
+
+def file_digest(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "unreadable"
+
+
+def current_context(project: Path, root: Path, cfg: Path) -> dict:
+    """What a child dispatched from `project` with this plugin root and config dir would be given beyond the agent file itself."""
+    hashes = sorted(file_digest(p) for p in memory_files(project, cfg))
+    return {
+        "cwd_chars": len(str(project)), "plugin_root_chars": len(str(root)),
+        "config_dir_kind": config_dir_kind(), "claude_md_sha256": hashes, "measuring_config": measuring_config(cfg),
+    }
+
+
+def context_differences(recorded: dict, now: dict) -> list[str]:
+    """What differs between the context a ledger was measured in and a measuring run's. Used only by `--measure`, to decide whether
+    its figures can be compared with the ledger's; it never decides how a shipped figure is labelled (settings, skills and the
+    rest of the config are not in the fingerprint, so a match proves nothing about them)."""
+    out = []
+    if recorded["cwd_chars"] != now["cwd_chars"]:
+        out.append(f"project path length {now['cwd_chars']} against {recorded['cwd_chars']}")
+    if recorded["plugin_root_chars"] != now["plugin_root_chars"]:
+        out.append(f"plugin path length {now['plugin_root_chars']} against {recorded['plugin_root_chars']}")
+    if recorded["config_dir_kind"] != now["config_dir_kind"]:
+        out.append(f"config dir kind {now['config_dir_kind']} against {recorded['config_dir_kind']}")
+    if recorded.get("measuring_config", {}) != now["measuring_config"]:
+        out.append("the preamble-limiting settings differ")
+    if sorted(recorded["claude_md_sha256"]) != now["claude_md_sha256"]:
+        out.append(f"{len(now['claude_md_sha256'])} CLAUDE.md file(s) loaded here against {len(recorded['claude_md_sha256'])} when measured")
+    return out
+
+
+MEMORY_BLOCK = re.compile(r"Contents of (\S+) \(([^)]*)\):\n+(.*?)(?=\n+Contents of \S+ \([^)]*\):\n|</system-reminder>|\Z)", re.S)
+
+
+def loaded_memory(path: Path) -> list[list[tuple[str, str]]]:
+    """For each attachment record of a child's transcript that renders `Contents of <path> (...)` blocks, the (path, sha256 of the text)
+    of every block in it. This is what the child was actually given, as the harness rendered it."""
+    records = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            rendered = obj.get("rendered") if isinstance(obj, dict) and obj.get("type") == "attachment" else None
+            if not isinstance(rendered, list):
+                continue
+            blocks = []
+            for item in rendered:
+                text = item.get("content") if isinstance(item, dict) else None
+                if isinstance(text, str):
+                    blocks += [(m.group(1), hashlib.sha256(m.group(3).strip().encode("utf-8")).hexdigest()) for m in MEMORY_BLOCK.finditer(text)]
+            if blocks:
+                records.append(blocks)
+    return records
+
+
+def duplicate_memory_problem(path: Path) -> str | None:
+    """A child that was given the same instruction text twice (a global CLAUDE.md that loads again as the `.claude/CLAUDE.md` of a directory
+    above the project, say) pays for it twice; its figure is not the plugin's, so it fails."""
+    for blocks in loaded_memory(path):
+        counts: dict[str, list[str]] = {}
+        for file, digest in blocks:
+            counts.setdefault(digest, []).append(file)
+        for files in counts.values():
+            if len(files) > 1:
+                return f"the child was given the same instruction text {len(files)} times ({', '.join(files)}), so the figure counts it twice"
+    return None
+
+
+def run_listing(args) -> int:
+    rep = Report()
+    exe = find_claude(rep, LISTING)
+    if exe is None:
+        return rep.summary(LISTING, args.strict)
+    root = runtime_plugin_root(args)
+    if args.measure:
+        return run_listing_measure(args, rep, exe, root)
+    agents = shipped_agents(root)
+    if not agents:
+        rep.add(FAIL, LISTING, f"no shipped agent file under {root / 'agents'}, so there is nothing to list")
+        return rep.summary(LISTING, args.strict)
+    entries = {f"supespec:{p.stem}": listing_entry(p) for p in agents}
+    text = "".join(entries.values())
+    ledger, problem = read_ledger(root)
+    fix = remeasure_command(LISTING, root)
+    stale = problem or (ledger_listing_hash_problem(ledger, text) if ledger is not None else None)
+    if stale:
+        rep.add(FAIL, LISTING, f"{stale}; run {fix}")
+    else:
+        rep.add(PASS, LISTING, f"always-on listing cost: {len(entries)} agents, {len(text)} chars, {ledger['listing']['tokens']} tokens ({baseline_label(ledger)})")
+    argv = [exe, "-p", "--plugin-dir", str(root), "--model", LIVE_MODEL, "--effort", LIVE_EFFORT, "--no-session-persistence", LISTING_PROMPT]
+    try:
+        proc = run_claude(argv, args.timeout)
+    except subprocess.TimeoutExpired:
+        rep.add(FAIL, LISTING, f"claude -p did not finish within {args.timeout} seconds")
+        return rep.summary(LISTING, args.strict)
+    except OSError as exc:
+        rep.add(ERROR, LISTING, f"cannot run claude: {exc}")
+        return rep.summary(LISTING, args.strict)
+    if proc.returncode != 0:
+        rep.add(FAIL, LISTING, f"claude -p exited {proc.returncode}: {tail(proc.stderr or proc.stdout)}")
+        return rep.summary(LISTING, args.strict)
+    listed = set(SUPESPEC_NAME.findall(proc.stdout))
+    missing = sorted(set(entries) - listed)
+    extra = sorted(listed - set(entries))
+    if missing:
+        rep.add(FAIL, LISTING, f"a fresh claude -p --plugin-dir {root} does not list {len(missing)} of {len(entries)} agents: {', '.join(missing)}")
+    else:
+        rep.add(PASS, LISTING, f"a fresh claude -p --plugin-dir lists all {len(entries)} supespec: agents")
+    for name in extra:
+        rep.add(WARN, LISTING, f"{name} is listed but no agent file ships under {root / 'agents'}")
+    return rep.summary(LISTING, args.strict)
+
+
+# ---------------------------------------------------------------- measuring (`--measure` reads real token counts; nothing here estimates)
+# Every token figure comes from `claude` itself: the first-request usage of a real run. Nothing here estimates.
+
+
+def plugin_id(root: Path) -> str:
+    """`<plugin name>@<marketplace>`, the key `enabledPlugins` takes; the name is the plugin.json name, else the directory name."""
+    try:
+        name = json.loads((root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")).get("name")
+    except (OSError, ValueError, AttributeError):
+        name = None
+    return f"{name if isinstance(name, str) and name else root.name}@{MARKETPLACE}"
+
+
+def request_tokens(usage) -> int | None:
+    """One request's input size: input_tokens + cache_creation_input_tokens + cache_read_input_tokens; None when any is missing."""
+    fields = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    if not isinstance(usage, dict) or not all(is_count(usage.get(f)) for f in fields):
+        return None
+    return sum(usage[f] for f in fields)
+
+
+def json_run_tokens(stdout: str) -> tuple[int | None, str | None]:
+    """(first-request tokens, None) from the JSON `claude -p --output-format json` prints, or (None, why not); one iteration only."""
+    try:
+        doc = json.loads(stdout)
+    except ValueError:
+        return None, "did not print one JSON object"
+    if not isinstance(doc, dict):
+        return None, "did not print one JSON object"
+    if doc.get("is_error"):
+        return None, f"reported an error: {tail(str(doc.get('result')))}"
+    usage = doc.get("usage")
+    iterations = usage.get("iterations") if isinstance(usage, dict) else None
+    if not isinstance(iterations, list) or len(iterations) != 1:
+        found = len(iterations) if isinstance(iterations, list) else "no"
+        return None, f"usage holds {found} iterations, not exactly 1, so the usage is not the first request's alone"
+    total = request_tokens(usage)
+    if total is None:
+        return None, "usage lacks input_tokens, cache_creation_input_tokens or cache_read_input_tokens"
+    return total, None
+
+
+def measure_parent_request(exe: str, root: Path, with_plugin: bool, project: Path, timeout: int) -> tuple[int | None, str | None]:
+    """The first-request tokens of one `claude -p` parent in `project`, with or without `--plugin-dir`; both runs carry the same
+    `--settings` override that disables an installed copy of the plugin, so only the --plugin-dir load differs."""
+    label = f"claude -p {'with' if with_plugin else 'without'} --plugin-dir"
+    argv = [exe, "-p"]
+    if with_plugin:
+        argv += ["--plugin-dir", str(root)]  # first: the flag takes a list, so no positional argument may follow it directly
+    argv += [
+        "--output-format", "json", "--no-session-persistence", "--model", PARENT_MODEL, "--effort", PARENT_EFFORT,
+        "--permission-mode", "acceptEdits", "--settings", json.dumps({"enabledPlugins": {plugin_id(root): False}}), MEASURE_BRIEF,
+    ]
+    try:
+        proc = run_claude(argv, timeout, cwd=project)
+    except subprocess.TimeoutExpired:
+        return None, f"{label} did not finish within {timeout} seconds"
+    except OSError as exc:
+        return None, f"cannot run claude: {exc}"
+    if proc.returncode != 0:
+        return None, f"{label} exited {proc.returncode}: {tail(proc.stderr or proc.stdout)}"
+    tokens, why = json_run_tokens(proc.stdout)
+    return tokens, (f"{label}: {why}" if why else None)
+
+
+def measure_listing(exe: str, root: Path, project: Path, timeout: int) -> tuple[dict | None, list[str]]:
+    """The plugin's listing cost as the difference of two parents' first requests (with minus without `--plugin-dir`).
+
+    A discarded run goes first: the first run in a fresh config dir reads 256 tokens fewer (the harness has not yet created the
+    project's auto-memory directory, so that prompt block is absent), which would have made the plugin look 256 tokens cheaper.
+    """
+    _warmup, why_warmup = measure_parent_request(exe, root, False, project, timeout)
+    if why_warmup:
+        return None, [f"warm-up run: {why_warmup}"]
+    with_tokens, why_with = measure_parent_request(exe, root, True, project, timeout)
+    without_tokens, why_without = measure_parent_request(exe, root, False, project, timeout)
+    problems = [w for w in (why_with, why_without) if w]
+    if problems or with_tokens is None or without_tokens is None:
+        return None, problems
+    if with_tokens <= without_tokens:
+        return None, [f"the parent with --plugin-dir read {with_tokens} tokens and the one without read {without_tokens}: the plugin added nothing, so the listing cost is unproven"]
+    text = listing_text(root)
+    return {
+        "with_plugin": with_tokens, "without_plugin": without_tokens, "tokens": with_tokens - without_tokens,
+        "text_sha256": sha256_text(text), "bytes": len(text.encode("utf-8")), "lines": text.count("\n"),
+    }, []
+
+
+def prior_ledger(path: Path, context: dict) -> dict | None:
+    """The ledger already at `path`, when it was measured in the same context (same path lengths, config dir kind and CLAUDE.md files)."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("schema") != LEDGER_SCHEMA or ledger_roles_problem(doc) is not None or ledger_figures_problem(doc) is not None:
+        return None
+    return doc if not context_differences(doc["context"], context) else None
+
+
+def write_ledger_file(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+
+def runtime_override_problems(cfg: Path, project: Path) -> list[str]:
+    """Override variables set in the environment, in the config dir's settings, or in the project's `.claude/settings.json` or
+    `settings.local.json`: a run under them proves the override, not the routing."""
+    roots = [project]
+    try:
+        top = git_in(project, "rev-parse", "--show-toplevel")
+        if top.returncode == 0 and top.stdout.strip():
+            roots.append(Path(top.stdout.strip()))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return env_override_hits([(str(cfg / "settings.json"), read_settings_env(cfg / "settings.json")), *project_settings_envs(*roots)])
+
+
+def fail_on_overrides(rep: Report, check: str, cfg: Path, project: Path) -> bool:
+    problems = runtime_override_problems(cfg, project)
+    for problem in problems:
+        rep.add(FAIL, check, f"{problem}; unset it, nothing was run")
+    return bool(problems)
+
+
+def run_listing_measure(args, rep: Report, exe: str, root: Path) -> int:
+    cfg = config_dir(Path(os.path.expanduser("~")))
+    if fail_on_overrides(rep, LISTING, cfg, args.project_dir):
+        return rep.summary(LISTING, args.strict)
+    if not shipped_agents(root):
+        rep.add(FAIL, LISTING, f"no shipped agent file under {root / 'agents'}, so there is nothing to measure")
+        return rep.summary(LISTING, args.strict)
+    result, problems = measure_listing(exe, root, args.project_dir, args.timeout)
+    for problem in problems:
+        rep.add(FAIL, LISTING, problem)
+    if result is None:
+        return rep.summary(LISTING, args.strict)
+    target = args.ledger_out or root / LEDGER_FILE
+    try:
+        prior = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        prior = None
+    note = ""
+    if isinstance(prior, dict) and ledger_listing_problem(prior) is None and prior["listing"]["text_sha256"] == result["text_sha256"]:
+        # the listing figure does not depend on the project, so the same text must read the same in any context
+        if prior["listing"]["tokens"] == result["tokens"]:
+            note = "; reproduces the ledger"
+        else:
+            rep.add(FAIL, LISTING, f"the same listing text read {result['tokens']} tokens now and {prior['listing']['tokens']} in the ledger; a measurement of the same text must repeat exactly")
+    rep.add(
+        PASS, LISTING,
+        f"measured listing cost: {result['lines']} agents, {result['bytes']} bytes, {result['tokens']} tokens "
+        f"({result['with_plugin']} with the plugin, {result['without_plugin']} without){note}",
+    )
+    if args.ledger_out and not rep.counts[FAIL]:
+        doc = prior if isinstance(prior, dict) and prior.get("schema") == LEDGER_SCHEMA else {}  # keep the role figures it holds
+        held_unsigned = "roles" in doc and ledger_figures_problem(doc) is not None  # never re-sign figures that already fail their own hash
+        doc.update({"schema": LEDGER_SCHEMA, "listing": {k: result[k] for k in ("text_sha256", "bytes", "lines", "tokens")}})
+        doc.pop("figures_sha256", None)
+        if not held_unsigned:
+            doc["figures_sha256"] = ledger_figures_digest(doc)
+        write_ledger_file(args.ledger_out, doc)
+        rep.add(PASS, LISTING, f"wrote the listing figures to {args.ledger_out}")
+    return rep.summary(LISTING, args.strict)
+
+
+def parent_agent_calls(cfg: Path, session: str) -> list[dict] | None:
+    """The input of every Agent tool call in the probe parent's transcript, in order; None when the parent left no transcript."""
+    paths = sorted(cfg.glob(f"projects/*/{session}.jsonl"))
+    if not paths:
+        return None
+    calls = []
+    with open(paths[0], encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            message = obj.get("message") if isinstance(obj, dict) else None
+            content = message.get("content") if isinstance(message, dict) else None
+            if obj.get("type") != "assistant" or not isinstance(content, list):
+                continue
+            calls.extend((b.get("input") or {}) for b in content if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Agent")
+    return calls
+
+
+def read_first_request(path: Path) -> tuple[str | None, int | None]:
+    """(the child's prompt, the first request's tokens) from a subagent transcript: the first `user` line and the first `assistant` line's usage."""
+    prompt = None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            if obj.get("type") == "user" and prompt is None:
+                prompt = result_text(message.get("content"))
+            elif obj.get("type") == "assistant":
+                return prompt, request_tokens(message.get("usage"))
+    return prompt, None
+
+
+def measure_dispatch(exe: str, plugin_dir: Path, calls: list[tuple[str, str]], project: Path, cfg: Path, timeout: int) -> tuple[list[int | None], list[str], list[list[str] | None]]:
+    """One sonnet low parent makes one foreground Agent call per `(agent type, brief)`, each on haiku at low effort; the first-request
+    tokens of each child come from its own transcript (matched by agent type and prompt, never by order). Returns (tokens per call, problems,
+    the instruction files each child was given, by path; None for a child that was not matched)."""
+    session = str(uuid.uuid4())
+    blocks = "".join(MEASURE_BLOCK.format(agent=a, model=LIVE_MODEL, effort=LIVE_EFFORT, brief=b) for a, b in calls)
+    argv = [
+        exe, "-p", "--plugin-dir", str(plugin_dir), "--model", PARENT_MODEL, "--effort", PARENT_EFFORT,
+        "--permission-mode", "acceptEdits", "--session-id", session, MEASURE_PROMPT.format(blocks=blocks),
+    ]
+    none = [None] * len(calls)
+    nomem: list[list[str] | None] = [None] * len(calls)
+    try:
+        proc = run_claude(argv, timeout, cwd=project)
+    except subprocess.TimeoutExpired:
+        return none, [f"claude -p did not finish within {timeout} seconds"], nomem
+    except OSError as exc:
+        return none, [f"cannot run claude: {exc}"], nomem
+    if proc.returncode != 0:
+        return none, [f"claude -p exited {proc.returncode}: {tail(proc.stderr or proc.stdout)}"], nomem
+    problems: list[str] = []
+    made = parent_agent_calls(cfg, session)
+    if made is None:
+        problems.append(f"{PARENT_DEFECT}: no parent transcript {cfg}/projects/*/{session}.jsonl, so the model and effort the parent passed are unproven")
+    elif len(made) != len(calls):
+        problems.append(f"{PARENT_DEFECT}: the parent made {len(made)} Agent calls, not the {len(calls)} listed")
+    else:
+        for (agent, _brief), call in zip(calls, made):
+            for field, want in (("model", LIVE_MODEL), ("effort", LIVE_EFFORT)):
+                if call.get(field) != want:
+                    problems.append(f"{PARENT_DEFECT}: the Agent call for {agent} passed {field} {call.get(field)!r}, not {want!r}")
+    children = []
+    for path in session_transcripts(cfg, session):
+        prompt, tokens = read_first_request(path)
+        children.append({"path": path, "type": read_meta(path).get("agentType"), "prompt": prompt, "tokens": tokens})
+    results: list[int | None] = []
+    memory: list[list[str] | None] = []
+    used = set()
+    for agent, brief in calls:
+        label = agent if brief == MEASURE_BRIEF else f"{agent} (brief repeated {brief.count(MEASURE_BRIEF)} times)"
+        hits = [c for c in children if c["type"] in (agent, agent.split(":", 1)[-1]) and isinstance(c["prompt"], str) and c["prompt"].strip() == brief]
+        if len(hits) != 1:
+            problems.append(f"{label}: {len(hits)} child transcripts under {cfg}/projects/*/{session}/subagents/ ran it with that exact brief, not one, so its preamble is unproven")
+            results.append(None)
+            memory.append(None)
+            continue
+        child = hits[0]
+        used.add(child["path"])
+        found = [] if child["tokens"] is not None else ["the child's first assistant line records no usage"]
+        if read_meta(child["path"]).get("requestShape") != FOREGROUND:
+            found.append(f"the child's requestShape is {read_meta(child['path']).get('requestShape')!r}, not {FOREGROUND!r}")
+        found += audit_transcript(child["path"], Route(LIVE_MODEL, LIVE_EFFORT, "the preamble measurement override"))[0]
+        dup = duplicate_memory_problem(child["path"])
+        if dup:
+            found.append(dup)
+        problems.extend(f"{label}: {p}" for p in found)
+        results.append(None if found else child["tokens"])
+        memory.append(sorted({file for blocks in loaded_memory(child["path"]) for file, _digest in blocks}))
+    for child in children:
+        if child["path"] not in used:
+            problems.append(f"{child['path'].stem}: an unexpected child ({child['type']}) ran, so the session is not the one measured")
+    return results, problems, memory
+
+
+def agent_tools(path: Path) -> tuple[str, ...] | None:
+    """The tools an agent file declares, in file order; None when it has no `tools` key (it then gets every tool) or cannot be read."""
+    try:
+        fm, _body = common.parse_frontmatter(common.read_text(path))
+    except common.SupespecError:
+        return None
+    tools = fm.get("tools")
+    names = tuple(t.strip() for t in tools.split(",") if t.strip()) if isinstance(tools, str) else ()
+    return names or None
+
+
+def tool_control_sets(agents: list[Path]) -> list[tuple[str, ...]]:
+    """The distinct tool sets of the shipped agents that hold more than the Read-only control's one tool, in a stable order.
+    A set is the tools, not their order: the same tools in another order are one set (one control), keyed on the sorted tuple;
+    the control declares them in the order of the first agent that has them."""
+    first_seen: dict[tuple[str, ...], tuple[str, ...]] = {}
+    for tools in map(agent_tools, agents):
+        if tools is not None and len(tools) > 1:
+            first_seen.setdefault(tuple(sorted(tools)), tools)
+    return [first_seen[key] for key in sorted(first_seen)]
+
+
+def write_control_plugin(out_dir: Path, tool_sets: list[tuple[str, ...]] = ()) -> Path:
+    """A scratch plugin: one Read-only agent that drops CLAUDE.md and the same agent that keeps it, and one more per tool set, each with that set."""
+    plugin = out_dir / CONTROL_PLUGIN
+    (plugin / "agents").mkdir(parents=True, exist_ok=True)
+    for name, omit in ((CONTROL_BARE, "true"), (CONTROL_MD, "false")):
+        (plugin / "agents" / f"{name}.md").write_text(CONTROL_AGENT.format(name=name, omit=omit, tools="Read"), encoding="utf-8")
+    for i, tools in enumerate(tool_sets, 1):
+        (plugin / "agents" / f"{CONTROL_TOOLS_PREFIX}{i}.md").write_text(CONTROL_AGENT.format(name=f"{CONTROL_TOOLS_PREFIX}{i}", omit="true", tools=", ".join(tools)), encoding="utf-8")
+    return plugin
+
+
+def run_preamble_measure(args, rep: Report, exe: str, root: Path, agents: list[Path]) -> None:
+    check = PREAMBLE
+    project = args.project_dir
+    cfg = config_dir(Path(os.path.expanduser("~")))
+    if fail_on_overrides(rep, check, cfg, project):
+        return
+    context = current_context(project, root, cfg)
+    target = args.ledger_out or root / LEDGER_FILE
+    prior = prior_ledger(target, context)  # only a ledger measured in this very context is compared figure by figure
+    try:
+        any_prior = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        any_prior = None
+
+    def same(label: str, recorded, now) -> str:
+        """The note for a figure, and a FAIL when the same input read differently the second time."""
+        if recorded is None:
+            return ""
+        if recorded == now:
+            return "; reproduces the ledger"
+        rep.add(FAIL, check, f"{label}: {now} now and {recorded} in the ledger for the same input; a measurement of the same input must repeat exactly (unless the config differs in a way the context fingerprint does not record, such as settings or skills)")
+        return ""
+
+    loaded = len(context["claude_md_sha256"])
+    configured = ", ".join(context["measuring_config"]) or "none"
+    rep.add(PASS, check, f"context: measuring {project}, {loaded or 'no'} CLAUDE.md file(s) loaded, config dir kind {context['config_dir_kind']}, preamble-limiting settings in the config dir: {configured}")
+    listing, problems = measure_listing(exe, root, project, args.timeout)
+    for problem in problems:
+        rep.add(FAIL, check, f"listing: {problem}")
+    if listing is None:
+        return
+    recorded = any_prior.get("listing") if isinstance(any_prior, dict) and isinstance(any_prior.get("listing"), dict) else {}
+    note = same("listing", recorded.get("tokens"), listing["tokens"]) if recorded.get("text_sha256") == listing["text_sha256"] else ""
+    rep.add(PASS, check, f"listing: {listing['tokens']} tokens measured ({listing['lines']} agents, {listing['bytes']} bytes; {listing['with_plugin']} with the plugin, {listing['without_plugin']} without){note}")
+
+    calls = [(f"supespec:{p.stem}", MEASURE_BRIEF) for p in agents]
+    first, problems, _memory = measure_dispatch(exe, root, calls, project, cfg, args.timeout * len(calls))
+    for problem in problems:
+        rep.add(FAIL, check, problem)
+    if problems or any(v is None for v in first):
+        return
+
+    tool_sets = tool_control_sets(agents)
+    plugin = write_control_plugin(args.out_dir, tool_sets)
+    bare, with_md = f"{CONTROL_PLUGIN}:{CONTROL_BARE}", f"{CONTROL_PLUGIN}:{CONTROL_MD}"
+    many = " ".join([MEASURE_BRIEF] * CONTROL_COPIES)
+    tool_labels = [f"{CONTROL_PLUGIN}:{CONTROL_TOOLS_PREFIX}{i}" for i in range(1, len(tool_sets) + 1)]
+    tool_calls = [(label, MEASURE_BRIEF) for label in tool_labels]
+    measured, problems, memory = measure_dispatch(
+        exe, plugin, [(bare, MEASURE_BRIEF), (with_md, MEASURE_BRIEF), (bare, many), *tool_calls], project, cfg, args.timeout * (3 + len(tool_calls)))
+    once_t, md_t, many_t, *tool_t = measured
+    md_files = memory[1]
+    # A failed per-tool control only feeds the printed per-tool rows (never the ledger): it is a WARN on those rows, and the ledger is still
+    # written. A failure of any other control, or of the session itself, still FAILs.
+    tool_failed = {label: [p for p in problems if p.startswith(f"{label}: ")] for label in tool_labels}
+    problems = [p for p in problems if not any(p.startswith(f"{label}: ") for label in tool_labels)]
+    for problem in problems:
+        rep.add(FAIL, check, f"controls: {problem}")
+    if problems or None in (once_t, md_t, many_t):
+        return
+    # What the non-omit control child was given must be something this check can see, or "context matches" proves nothing.
+    visible = {p.resolve() for p in memory_files(project, cfg)}
+    hidden = [f for f in (md_files or []) if Path(f).resolve() not in visible]
+    for file in hidden:
+        rep.add(FAIL, check, f"controls: the child was given {file}, which the doctor's context check does not know to look for, so a later check could not tell whether it is present")
+    if hidden:
+        return
+    extra = many_t - once_t
+    if extra <= 0 or extra % (CONTROL_COPIES - 1):
+        rep.add(FAIL, check, f"controls: the brief repeated {CONTROL_COPIES} times read {many_t} tokens against {once_t} once; {extra} is not a whole number of tokens for {CONTROL_COPIES - 1} extra copies, so the brief's cost is unproven")
+        return
+    brief_tokens = extra // (CONTROL_COPIES - 1)
+    claude_md = md_t - once_t
+    note = same("brief", (prior or {}).get("brief_tokens"), brief_tokens)
+    rep.add(PASS, check, f"brief: {brief_tokens} tokens per copy of {MEASURE_BRIEF!r} ({many_t} with {CONTROL_COPIES} copies, {once_t} with one){note}")
+    recorded_md = (prior or {}).get("claude_md_tokens") if isinstance((prior or {}).get("claude_md_tokens"), dict) else {}
+    note = same("CLAUDE.md", recorded_md.get("tokens"), claude_md)
+    rep.add(PASS, check, f"CLAUDE.md in {project}: {claude_md} tokens an agent without omitClaudeMd pays ({md_t} against {once_t}){note}")
+
+    roles = {}
+    for path, fr in zip(agents, first):
+        try:
+            fm, _body = common.parse_frontmatter(common.read_text(path))
+        except common.SupespecError as exc:
+            rep.add(FAIL, check, f"{path.stem}: cannot read the agent frontmatter: {exc}")
+            continue
+        row = {
+            "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "omit_claude_md": fm.get("omitClaudeMd") == "true",
+            "first_request_tokens": fr, "preamble_tokens": fr - brief_tokens,
+        }
+        roles[path.stem] = row
+        old = ((prior or {}).get("roles") or {}).get(path.stem) if isinstance((prior or {}).get("roles"), dict) else None
+        note = same(path.stem, old.get("preamble_tokens"), row["preamble_tokens"]) if isinstance(old, dict) and old.get("file_sha256") == row["file_sha256"] else ""
+        rep.add(PASS, check, f"{path.stem}: {row['preamble_tokens']} tokens measured in this project (first request {fr}, brief {brief_tokens}){note}")
+    # Per-tool rows (measure only, never written to the ledger): each tool set's control, against the one-tool Read control.
+    delta_by_set = {tuple(sorted(t)): None if tokens is None else tokens - once_t for t, tokens in zip(tool_sets, tool_t)}
+    why_unmeasured = {tuple(sorted(t)): "; ".join(tool_failed[label]) or "its control child was not measured" for t, label in zip(tool_sets, tool_labels)}
+    for path in agents:
+        tools = agent_tools(path)
+        if tools is None:
+            rep.add(PASS, check, f"per-tool: {path.stem}: no tools key, so it gets every tool; the cost per tool is not separable")
+        elif len(tools) == 1:
+            rep.add(PASS, check, f"per-tool: {path.stem}: 1 tool ({tools[0]}), the one-tool control itself ({once_t} tokens with the brief)")
+        else:
+            key = tuple(sorted(tools))
+            delta = delta_by_set[key]
+            if delta is None:
+                rep.add(WARN, check, f"per-tool: {path.stem}: {len(tools)} tools, not measured ({why_unmeasured[key]}); the ledger does not depend on it")
+                continue
+            rep.add(PASS, check, f"per-tool: {path.stem}: {len(tools)} tools, {delta} tokens over the one-tool Read control, "
+                                 f"{delta / (len(tools) - 1):.1f} tokens per added tool ({', '.join(tools)})")
+    if rep.counts[FAIL] or rep.counts[ERROR]:
+        return
+    if args.ledger_out:
+        doc = {
+            "schema": LEDGER_SCHEMA, "brief": MEASURE_BRIEF, "brief_tokens": brief_tokens, "context": context,
+            "listing": {k: listing[k] for k in ("text_sha256", "bytes", "lines", "tokens")},
+            "claude_md_tokens": {"tokens": claude_md},
+            "roles": roles,
+        }
+        doc["figures_sha256"] = ledger_figures_digest(doc)
+        write_ledger_file(args.ledger_out, doc)
+        rep.add(PASS, check, f"wrote the ledger to {args.ledger_out} ({loaded or 'no'} CLAUDE.md file(s) loaded when measured)")
+
+
+def run_preamble(args) -> int:
+    rep = Report()
+    exe = find_claude(rep, PREAMBLE)
+    if exe is None:
+        return rep.summary(PREAMBLE, args.strict)
+    root = runtime_plugin_root(args)
+    agents = shipped_agents(root)
+    if not agents:
+        rep.add(FAIL, PREAMBLE, f"no shipped agent file under {root / 'agents'}, so there is nothing to measure or check")
+        return rep.summary(PREAMBLE, args.strict)
+    if args.measure:
+        run_preamble_measure(args, rep, exe, root, agents)
+        return rep.summary(PREAMBLE, args.strict)
+    fix = remeasure_command(PREAMBLE, root)
+    ledger, problem = read_ledger(root)
+    problem = problem or (ledger_roles_problem(ledger) if ledger is not None else None)
+    if problem:
+        rep.add(FAIL, PREAMBLE, f"{problem}; run {fix}")
+        return rep.summary(PREAMBLE, args.strict)
+    listing_problem = ledger_listing_hash_problem(ledger, listing_text(root))
+    if listing_problem:
+        rep.add(FAIL, PREAMBLE, f"{listing_problem}; run {fix}")
+    stale = dict(ledger_role_problems(ledger, agents))
+    for name, why in stale.items():
+        rep.add(FAIL, PREAMBLE, f"{name}: {why}; run {fix}")
+    figures_problem = ledger_figures_problem(ledger)
+    if figures_problem:
+        rep.add(FAIL, PREAMBLE, f"{figures_problem}; run {fix}")
+    label = baseline_label(ledger)
+    rep.add(PASS, PREAMBLE, f"figures: {label}, not this project's own; run doctor preamble --measure to measure this project (nothing is written without --write-ledger)")
+    for path in agents:
+        if path.stem not in stale:
+            rep.add(PASS, PREAMBLE, f"{path.stem}: {ledger['roles'][path.stem]['preamble_tokens']} tokens, {label}")
+    return rep.summary(PREAMBLE, args.strict)
+
+
+def agent_type_problem(path: Path, name: str) -> str | None:
+    """A child whose recorded agent type is neither `supespec:<name>` nor `<name>` fell back to another agent; none recorded is unproven."""
+    agent_type = read_meta(path).get("agentType")
+    if not isinstance(agent_type, str) or not agent_type:
+        return f"no agentType recorded in {path.stem}.meta.json, so which agent ran is unproven"
+    if agent_type not in (name, f"supespec:{name}"):
+        return f"the child resolved as {agent_type}, not supespec:{name}"
+    return None
+
+
+ALLOW_FILE = "permissions.example.json"
+REFUSAL = re.compile(r"requires? approval|has been denied|was denied|permission denied", re.IGNORECASE)
+PASSING_STATUS = ("Status: DONE", "Status: DONE_WITH_CONCERNS")
+FOREGROUND = "foreground"
+
+
+def read_allow_list(root: Path) -> list[str]:
+    """The Bash allow rules the plugin installs (`permissions.allow` of its permissions.example.json); a missing or malformed file raises."""
+    path = root / ALLOW_FILE
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        allow = doc["permissions"]["allow"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise common.SupespecError(f"cannot read permissions.allow from {path}: {exc}") from exc
+    if not isinstance(allow, list) or not allow or not all(isinstance(r, str) and r and "," not in r for r in allow):
+        raise common.SupespecError(f"{path}: permissions.allow must be a non-empty list of rules without commas")
+    return allow
+
+
+CONTRACT_FILE = "reference/agent-contract.json"
+TEMPLATE_KIND = re.compile(r"report-([a-z]+)\.md")
+
+
+def read_report_kinds(root: Path) -> dict[str, str]:
+    """Each contracted agent's report kind, taken from its contract row's `template` (`report-<kind>.md`); a missing or malformed file raises."""
+    path = root / CONTRACT_FILE
+    try:
+        agents = json.loads(path.read_text(encoding="utf-8"))["agents"]
+        return {name: TEMPLATE_KIND.fullmatch(row["template"]).group(1) for name, row in agents.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise common.SupespecError(f"cannot read each agent's report template from {path}: {exc}") from exc
+
+
+def read_probe_inputs(root: Path) -> dict[str, list[str]]:
+    """Each contracted agent's `probe_inputs` (default none): what its input contract needs beyond the generic brief. An unknown token raises."""
+    path = root / CONTRACT_FILE
+    try:
+        agents = json.loads(path.read_text(encoding="utf-8"))["agents"]
+        inputs = {name: list(row.get("probe_inputs", [])) for name, row in agents.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise common.SupespecError(f"cannot read probe_inputs from {path}: {exc}") from exc
+    for name, tokens in inputs.items():
+        unknown = [t for t in tokens if t not in PROBE_INPUTS]
+        if unknown:
+            raise common.SupespecError(f"{path}: {name} names probe_inputs {unknown} that doctor cannot write a brief line for (known: {', '.join(PROBE_INPUTS)})")
+    return inputs
+
+
+PARENT_DEFECT = "probe-parent defect, not an agent failure"
+
+
+def parent_problems(cfg: Path, session: str) -> list[str]:
+    """The probe parent's own Agent call must carry the route: `model` and `effort` exactly as the brief asked.
+
+    The parent's transcript is <config dir>/projects/<project>/<session>.jsonl; its Agent call is a `tool_use` block named `Agent`.
+    """
+    paths = sorted(cfg.glob(f"projects/*/{session}.jsonl"))
+    if not paths:
+        return [f"{PARENT_DEFECT}: no parent transcript {cfg}/projects/*/{session}.jsonl, so the model and effort the parent passed are unproven"]
+    calls = []
+    with open(paths[0], encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            message = obj.get("message") if isinstance(obj, dict) else None
+            content = message.get("content") if isinstance(message, dict) else None
+            if obj.get("type") != "assistant" or not isinstance(content, list):
+                continue
+            calls.extend((b.get("input") or {}) for b in content if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Agent")
+    if len(calls) != 1:
+        return [f"{PARENT_DEFECT}: the parent made {len(calls)} Agent calls, not exactly one, so which call ran the agent is unproven"]
+    problems = []
+    for field, want in (("model", LIVE_MODEL), ("effort", LIVE_EFFORT)):
+        got = calls[0].get(field)
+        if got is None:
+            problems.append(f"{PARENT_DEFECT}: the parent's Agent call omitted `{field}` (route is {want!r}), so the child ran on its frontmatter default")
+        elif got != want:
+            problems.append(f"{PARENT_DEFECT}: the parent's Agent call passed {field} {got!r}, not the route's {want!r}")
+    return problems
+
+
+def result_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(b.get("text", "") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return ""
+
+
+def final_reply(path: Path) -> str | None:
+    """The text of the child's last assistant message that carries text (its reply to the parent); None when it never replied."""
+    final = None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            message = obj.get("message") if isinstance(obj, dict) else None
+            content = message.get("content") if isinstance(message, dict) else None
+            if obj.get("type") != "assistant" or not isinstance(content, list):
+                continue
+            texts = [b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip()]
+            if texts:
+                final = texts[-1]
+    return final
+
+
+def child_reply_problems(path: Path) -> list[str]:
+    """The child itself, not the parent that relayed it, must have run in the foreground and ended on a DONE status line."""
+    problems = []
+    shape = read_meta(path).get("requestShape")
+    if shape != FOREGROUND:
+        problems.append(f"the child's requestShape is {shape!r}, not {FOREGROUND!r}: the parent did not wait for it, so what it did is unproven")
+    final = final_reply(path)
+    if final is None:
+        problems.append("the child's transcript holds no final reply, so whether it finished is unproven")
+    else:
+        opening = first_line(final).strip()
+        if opening not in PASSING_STATUS:
+            problems.append(f"the child's own final reply must open `Status: DONE` or `Status: DONE_WITH_CONCERNS`; it opened {opening[:80]!r}")
+    return problems
+
+
+def validate_report_problems(transcripts: list[Path]) -> list[str]:
+    """The child must have run `scripts/validate-report` through Bash, and no such call may have been refused.
+
+    Real shape: a `type: assistant` line holds `message.content[]` blocks of type `tool_use` (name `Bash`, `input.command`); the
+    answer is a `type: user` line holding a `tool_result` block with the same `tool_use_id`, `content` and `is_error`.
+    """
+    calls: dict[str, str] = {}  # tool_use id -> command
+    results: dict[str, str] = {}  # tool_use id -> result text
+    for path in transcripts:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                message = obj.get("message") if isinstance(obj, dict) else None
+                content = message.get("content") if isinstance(message, dict) else None
+                if not isinstance(content, list):
+                    continue
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    if obj.get("type") == "assistant" and block.get("type") == "tool_use" and block.get("name") == "Bash":
+                        command = (block.get("input") or {}).get("command")
+                        if isinstance(command, str) and "scripts/validate-report" in command:
+                            calls[str(block.get("id"))] = command
+                    elif obj.get("type") == "user" and block.get("type") == "tool_result":
+                        results[str(block.get("tool_use_id"))] = result_text(block.get("content"))
+    if not calls:
+        return ["the child never ran scripts/validate-report through Bash, so \"ran validate-report to exit 0\" is unproven"]
+    problems = []
+    for call_id, command in calls.items():
+        if call_id not in results:
+            problems.append(f"the child's validate-report call has no recorded result: {tail(command)}")
+        elif REFUSAL.search(results[call_id]):
+            problems.append(f"the child's validate-report call was refused: {tail(results[call_id])}")
+    return problems
+
+
+def live_dispatch_one(exe: str, root: Path, name: str, project: Path, out_dir: Path, cfg: Path, timeout: int, allow: list[str], kind: str, probe_inputs: list[str]) -> tuple[list[str], str]:
+    """Dispatch one agent through a fresh `claude -p` run in `project`; return (problems, a one-line account of what held)."""
+    session = str(uuid.uuid4())
+    # The basename avoids report/summary/findings/analysis, which a subagent may not write.
+    report = out_dir / f"{name}-live.md"
+    rel = report.relative_to(project).as_posix()
+    prompt = LIVE_PROMPT.format(name=name, model=LIVE_MODEL, effort=LIVE_EFFORT, report=rel, inputs="".join(PROBE_INPUTS[t] for t in probe_inputs).replace("{project}", str(project)))
+    argv = [
+        exe, "-p", "--plugin-dir", str(root), "--model", PARENT_MODEL, "--effort", PARENT_EFFORT,
+        # The `=` form: --allowedTools is variadic, and a following argument would be read as one more tool name.
+        "--permission-mode", "acceptEdits", f"--allowedTools={','.join(allow)}",
+        # --add-dir is variadic too; the plugin folder lies outside the project in a stock install, and -p cannot ask to read it.
+        f"--add-dir={root}", "--session-id", session, prompt,
+    ]
+    try:
+        proc = run_claude(argv, timeout, cwd=project)
+    except subprocess.TimeoutExpired:
+        return [f"claude -p did not finish within {timeout} seconds"], ""
+    except OSError as exc:
+        return [f"cannot run claude: {exc}"], ""
+    if proc.returncode != 0:
+        return [f"claude -p exited {proc.returncode}: {tail(proc.stderr or proc.stdout)}"], ""
+    problems: list[str] = parent_problems(cfg, session)  # first, so a defect of the probe reads apart from a defect of the agent
+    if not report.is_file():
+        problems.append(f"the agent left no report at {report}")
+    else:
+        try:
+            # --kind: a Task Handoff written in place of the report the agent owes must fail, not pass as a handoff.
+            check = subprocess.run(
+                [sys.executable, "-I", str(HERE / "validate-report"), "--kind", kind, str(report)], capture_output=True, text=True, timeout=60
+            )
+            if check.returncode != 0:
+                problems.append(f"validate-report exited {check.returncode} on {report}: {tail(first_line(check.stderr or check.stdout))}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            problems.append(f"validate-report could not run: {exc}")
+    transcripts = session_transcripts(cfg, session)
+    if not transcripts:
+        problems.append(f"no child transcript under {cfg}/projects/*/{session}/subagents/, so the dispatch is unproven")
+    else:
+        problems.extend(validate_report_problems(transcripts))
+    resolved = []
+    for t in transcripts:
+        found, _account, _bad = audit_transcript(t, Route(LIVE_MODEL, LIVE_EFFORT, "the live-dispatch override"))
+        problems.extend(f"{t.stem}: {p}" for p in found)
+        problems.extend(f"{t.stem}: {p}" for p in child_reply_problems(t))
+        mismatch = agent_type_problem(t, name)
+        if mismatch:
+            problems.append(f"{t.stem}: {mismatch}")
+        resolved.append(read_meta(t).get("agentType") or "an agent")
+    account = f"report valid; {len(transcripts)} child transcript(s) on {LIVE_MODEL}/{LIVE_EFFORT}, resolved as {', '.join(map(str, resolved))}"
+    return problems, account
+
+
+def run_live(args) -> int:
+    rep = Report()
+    exe = find_claude(rep, LIVE)
+    if exe is None:
+        return rep.summary(LIVE, args.strict)
+    root = runtime_plugin_root(args)
+    agents = shipped_agents(root)
+    if not agents:
+        rep.add(FAIL, LIVE, f"no shipped agent file under {root / 'agents'}, so nothing was dispatched")
+        return rep.summary(LIVE, args.strict)
+    cfg = config_dir(Path(os.path.expanduser("~")))
+    if fail_on_overrides(rep, LIVE, cfg, args.project_dir):
+        return rep.summary(LIVE, args.strict)
+    for note in UNVERIFIED_ASSUMPTIONS:
+        print(f"NOTE {LIVE}: unverified: {note}", file=sys.stderr)
+    try:
+        allow = read_allow_list(root)
+    except common.SupespecError as exc:
+        rep.add(FAIL, LIVE, f"{exc}; without it no child can run validate-report, so nothing was dispatched")
+        return rep.summary(LIVE, args.strict)
+    try:
+        kinds = read_report_kinds(root)
+        inputs = read_probe_inputs(root)
+    except common.SupespecError as exc:
+        rep.add(FAIL, LIVE, f"{exc}; without it no report can be judged against the kind its agent owes, so nothing was dispatched")
+        return rep.summary(LIVE, args.strict)
+    out_dir = args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rep.log = out_dir / GATE_OUTPUT_FILE
+    rep.log.write_text("", encoding="utf-8")
+    rep.say(f"live-dispatch: run directory {out_dir} (gate output in {GATE_OUTPUT_FILE}, one {{agent}}-live.md report per agent)")
+    for path in agents:
+        kind = kinds.get(path.stem)
+        if kind is None:
+            rep.add(FAIL, LIVE, f"supespec:{path.stem}: no row in {root / CONTRACT_FILE}, so the report kind it owes is unknown; not dispatched")
+            continue
+        problems, account = live_dispatch_one(exe, root, path.stem, args.project_dir, out_dir, cfg, args.timeout, allow, kind, inputs.get(path.stem, []))
+        if problems:
+            rep.add(FAIL, LIVE, f"supespec:{path.stem}: {'; '.join(problems)}")
+        else:
+            rep.add(PASS, LIVE, f"supespec:{path.stem}: {account}")
+    return rep.summary(LIVE, args.strict)
+
+
+# name -> (add arguments to the subparser, validate the parsed arguments, run and return the exit code)
+SUBCOMMANDS = {
+    "static": (add_static_arguments, validate_static_arguments, run_static),
+    "audit-dispatch": (add_audit_arguments, validate_audit_arguments, run_audit),
+    "listing": (add_listing_arguments, validate_measure_arguments, run_listing),
+    "preamble": (add_preamble_arguments, validate_preamble_arguments, run_preamble),
+    "live-dispatch": (add_live_arguments, validate_live_arguments, run_live),
+}
+DEFAULT_SUBCOMMAND = "static"
+
+SUBCOMMAND_HELP = {
+    "static": "the seven static checks: route-targets-exist, map-policy, global-shadow, env-override, ledger-hashes, version-bumped, orchkit-version",
+    "audit-dispatch": "prove from subagent transcripts that each child ran on the model and effort it was routed to",
+    "listing": "run a fresh `claude -p --plugin-dir` and check it lists every shipped supespec: agent; show the measured always-on listing cost from the ledger (--measure re-measures it)",
+    "preamble": "check each shipped agent's file hash against the measured preamble ledger and show the measured tokens (--measure re-measures them)",
+    "live-dispatch": "dispatch each shipped supespec: agent once (sonnet low parent, per-call haiku low child), then validate its report and audit its transcript",
+}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="doctor",
+        description="The Supespec health gate: catches routing and policy drift. Every problem is surfaced, never silently passed.",
+        epilog=HOME_READS_NOTE
+        + "\nExit: 0 = no check failed; 1 = a gate failed (or a warning under --strict); 2 = usage or environment error.\n"
+        + f"With no subcommand, `{DEFAULT_SUBCOMMAND}` runs.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    subs = parser.add_subparsers(dest="command", metavar="SUBCOMMAND")
+    for name, (add_arguments, _validate, _run) in SUBCOMMANDS.items():
+        sub = subs.add_parser(
+            name,
+            help=SUBCOMMAND_HELP.get(name, name),
+            description=SUBCOMMAND_HELP.get(name, name),
+            epilog=(STATIC_CHECKS_NOTE + "\n" if name == "static" else "") + HOME_READS_NOTE,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        add_arguments(sub)
+    return parser
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or (argv[0] not in SUBCOMMANDS and argv[0] not in ("-h", "--help")):
+        argv.insert(0, DEFAULT_SUBCOMMAND)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _add, validate, run = SUBCOMMANDS[args.command]
+    validate(parser, args)
+    return run(args)
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+    except SystemExit:
+        raise
+    except BaseException as exc:  # a crash is never an exit 0 or 1
+        print(f"doctor: internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        code = 2
+    sys.stdout.flush()
+    sys.exit(code)

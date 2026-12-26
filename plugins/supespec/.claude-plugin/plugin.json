@@ -1,0 +1,10 @@
+{
+  "name": "supespec",
+  "description": "Bridge Spec Kit and Superpowers into one operator-driven flow.",
+  "version": "0.37.1",
+  "author": {
+    "name": "secopdotdev"
+  },
+  "license": "MIT",
+  "keywords": ["spec-kit", "superpowers", "sdd", "flow"]
+}

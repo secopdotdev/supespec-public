@@ -1,0 +1,23 @@
+ FAIL  ./sum.test.js
+  ✕ adds 1 + 2 to equal 3 (4 ms)
+
+  ● adds 1 + 2 to equal 3
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 3
+    Received: 0
+
+      2 |
+      3 | test('adds 1 + 2 to equal 3', () => {
+    > 4 |   expect(sum(1, 2)).toBe(3);
+        |                     ^
+      5 | });
+
+      at Object.toBe (sum.test.js:4:21)
+
+Test Suites: 1 failed, 1 total
+Tests:       1 failed, 1 total
+Snapshots:   0 total
+Time:        0.512 s
+Ran all test suites.

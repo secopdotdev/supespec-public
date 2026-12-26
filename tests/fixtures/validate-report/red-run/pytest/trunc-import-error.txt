@@ -1,0 +1,12 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+____________ test_imp_in_the_handler_for_a_known_key_after_retry_xx ____________
+
+    def test_imp_in_the_handler_for_a_known_key_after_retry_xx():
+>       from src.a import missing_name
+E       ImportError: cannot import name 'missing_name' from 'src.a' (/w/src/a.py)
+
+t_m.py:5: ImportError
+=========================== short test summary info ============================
+FAILED t_m.py::test_imp_in_the_handler_for_a_known_key_after_retry_xx - Impor...
+1 failed in 0.02s

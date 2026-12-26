@@ -1,0 +1,4 @@
+F                                                                        [100%]
+=========================== short test summary info ============================
+FAILED t_import.py::test_imp - ImportError: cannot import name 'missing_fn' f...
+1 failed in 0.01s

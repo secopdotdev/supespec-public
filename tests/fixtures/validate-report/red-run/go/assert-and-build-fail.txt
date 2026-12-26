@@ -1,0 +1,8 @@
+# example.com/toy/bad [example.com/toy/bad.test]
+bad/b_test.go:5:28: undefined: Missing
+FAIL	example.com/toy/bad [build failed]
+--- FAIL: TestAdd (0.00s)
+    g_test.go:7: want 3
+FAIL
+FAIL	example.com/toy/good	0.003s
+FAIL

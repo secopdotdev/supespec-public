@@ -1,0 +1,7 @@
+sum.bats
+ ✓ adds
+ ✗ subtracts
+   (in test file test/sum.bats, line 9)
+     `[ "$output" = "1" ]' failed
+
+2 tests, 1 failure

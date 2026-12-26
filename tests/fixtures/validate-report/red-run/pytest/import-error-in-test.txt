@@ -1,0 +1,12 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+___________________________________ test_imp ___________________________________
+
+    def test_imp():
+>       from src.a import missing_fn
+E       ImportError: cannot import name 'missing_fn' from 'src.a' (/w/src/a.py)
+
+t_import.py:2: ImportError
+=========================== short test summary info ============================
+FAILED t_import.py::test_imp - ImportError: cannot import name 'missing_fn' f...
+1 failed in 0.02s

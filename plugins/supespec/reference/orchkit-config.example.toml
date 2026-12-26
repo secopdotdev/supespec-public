@@ -1,0 +1,132 @@
+# Neutral example project configuration. Copy it to .supespec/orchkit.toml (or .orchkit.toml) and edit.
+# Unknown sections or keys are an error, so a typo fails closed. Relative paths resolve
+# against this file's directory, except for `.supespec/orchkit.toml`, where they resolve against the project root. A section or key left out takes its default.
+
+[project]
+toolkit = ""                                    # toolkit root; empty = wrapper search order
+integration_branch = "main"
+state_dir = ".scratch/orchkit"                  # sweep.json, runs.json, post-merge.json
+workspaces = [".superpowers/sdd/*", ".claude/worktrees/*/.superpowers/sdd/*"]
+worktrees = ".claude/worktrees"
+deny_names = []                                 # project names the toolkit files must not contain
+
+[sweep]
+max_age_s = 3600
+ignore_procs = ["sshd", "pyright"]
+task_outputs = "${TMPDIR:-/tmp}/claude-${UID}/*/*/tasks/b*.output"
+stale_output_min = 30
+stuck_wait_min = 30
+waiting_min = 15                                # a session waiting on the operator this long is reported
+stalled_min = 20                                # a busy session with no transcript or cpu activity this long is reported
+runaway_gb = 12                                 # a process above this resident size is reported at any age
+mem_floor_gb = 4                                # below this MemAvailable the top memory owners are listed
+psi_avg10_max = 20                              # at or above this memory PSI some avg10 the top owners are listed
+blocked_min = 10                                # a harness shell blocked on input this long is reported
+rereport_min = [60, 240, 1440]                  # re-report a finding when its age crosses each of these (minutes)
+first_sweep_max = 20                            # a project's first sweep prints at most this many aged findings
+ladder_window_min = 60                          # minutes after a step-1 relay before the project's controller is warned (step 2)
+idle = "auto"                                   # auto | windows | none | command
+idle_cmd = []                                   # used when idle = "command"
+capacity_cmd = []
+long_jobs = [".claude/worktrees/*/.superpowers/sdd/*/logs/*.pid"]
+scratch_budget_gb = 5                         # disk_budget: one budget path over this many GB is reported; 0 disables
+repo_budget_gb = 15                           # disk_budget: all budget paths together over this is reported; 0 disables
+budget_paths = [".scratch", ".superpowers", ".claude/worktrees", "tmp", ".audit/scratch"]  # globs relative to the repo root
+disk_check_min = 60                           # disk_budget: measure at most once per this many minutes
+checks = [{ name = "example-check", cmd = ["bash", "scripts/orch/checks/example.sh"], timeout_s = 20 }]
+
+[post_merge]
+steps = [
+  { name = "server",  cmd = ["systemctl", "--user", "restart", "app-server.service"] },
+  { name = "health",  wait_http = "http://127.0.0.1:8080/api/health", timeout_s = 80 },
+  { name = "rebuild", cmd = ["bash", "scripts/orch/hooks/rebuild.sh"] },
+  { name = "worker",  cmd = ["systemctl", "--user", "restart", "app-worker.service"], when_idle = ["bash", "scripts/orch/hooks/worker-idle.sh"], idle_timeout_s = 1800 },
+  { name = "cleanup", cleanup = true },
+  # { name = "progress-check", cmd = ["orchkit", "progress", "check"] },   # checks the progress page only; never writes
+]
+
+[cleanup]
+auto_apply = false                              # true = apply after dry_run_merges report-only merges; false = report only, always
+dry_run_merges = 5                              # the first N merges are report-only
+remote = "origin"                               # the backup remote: every commit on the branch must be on it
+push_unbacked = false                           # true = the script pushes an unbacked branch to `remote`, never forced
+archive_max_mb = 200                            # untracked and ignored files are archived first; a larger total = keep
+scratch_globs = [".superpowers/sdd/{plan}/*scratch*", ".scratch/build/p{key}"]
+disposable = ["**/__pycache__/**", "**/.pytest_cache/**", "**/node_modules/**", "**/mutants/**"]
+
+[safety]
+apply = { cleanup = false }                     # per verb: true = that verb mutates without --apply; false = report only
+
+[watch]
+deliver = "relay"                             # relay (SendMessage, the default) | socket (opt-in: `warn post` writes to the owner's inbox socket)
+stale_minutes = 45                             # `super watch`: a live run with no file change for this many minutes gives one STALE line
+
+[supervisor]
+claude_bin = "claude"
+permission_mode = "auto"                        # auto | dontAsk | acceptEdits | plan
+disallowed_tools = []                           # the project's deny list
+memory_max_gb = 8
+max_attempts = 3             # no longer read: the crash ladder is in the watcher limits file
+backoff_s = [300, 1800, 3600]
+usage_limit_patterns = ["usage limit", "rate limit", "429"]
+resume_prompt = "@package/templates/resume-prompt.md"   # required for resume; a file path, or @package/<path> inside the orchkit package
+
+[approvals]
+# The one first review per merge and its re-check never count against this and never ask (user, 2026-12-22).
+# Root-cause runs keep the rule below; ask in the batch, never mid-build.
+opus_root_cause = "ask"      # "ask" asks once for the Opus allowance (re-checks, root cause); an integer pre-approves that many dispatches
+auto_approve_listed = false  # reserved: the approval check does not read it, so it approves nothing (a plan row is approved only by its Note)
+# budget_usd = 25            # SAMPLE value, not the default. A note only: no dollar total stops a run or asks
+new_class_cap = 2            # consecutive new-class review rounds before the next one is treated as similar
+
+[classify]
+src_globs = ["src/**", "scripts/**"]
+risk_terms = ["submit", "send", "oauth", "token", "secret", "password", "payment", "lock", "atomic", "deny", "isolation", "irreversible", "delete"]
+risk_paths = ["src/payments/**", "src/auth/**"]
+mechanical_paths = ["docs/**", "*.md"]
+
+[measure]
+turn_prefixes = { sweep = "Controller sweep", message = "Another Claude session" }   # a prompt starting with one of these opens that turn kind
+bash_classes = { worktree_remove = "worktree remove", curl = "curl" }                # name = regex counted per Bash call; add the project's own
+
+[audit]
+areas = { backend = ["src/**"], ui = ["src/static/**"], tests = ["tests/**"], orch = ["scripts/**"], docs = ["docs/**", "*.md", ".claude/doctrine/**"] }
+attack_globs = [".scratch/build/p{key}/CLASSES.md", ".superpowers/sdd/{plan}/HANDOFF.md"]
+minors_globs = [".superpowers/sdd/{plan}/briefs/*-report.md", ".scratch/build/p{key}/block-*-report.md"]
+
+[slot]
+mem_headroom_gb = 6                       # GB of RAM `slot acquire --gb` and `slot run` leave out of the budget (budget = MemTotal - this)
+mem_floor_gb = 4                          # a `--gb` claim is refused when MemAvailable after it would fall below this many GB
+
+[checkpoint]
+min_saving_pct = 10                       # the handoff's `Checkpoint:` line sends a best-case saving under this percent to `Rulings needed:`; the builder never blocks on it
+
+[waves]
+hot = []                                  # paths or globs (e.g. "package.json") a task may not share a wave with
+
+[suite]
+timeout_s = 3600                          # seconds with no new output and no CPU use before the first run of `orchkit suite` is stopped (not a total limit)
+solo_timeout_s = 900                      # the same for each solo or base re-run of a failed node
+flakes = ""                               # known-flakes file for `orchkit suite` (`#` comments; a node is known when it starts with a line); "" = none
+remote_host = ""                          # host name for ~/.claude/tools/remote_suite.py: the first whole run of `orchkit suite` goes there when the tree is clean; "" = run here
+
+[layout]
+migrated = false                          # set by `orchkit layout migrate --apply`: `layout check` then judges every tracked file, not only new ones
+keep = []                                 # files the migration left where they were; an entry ending in "/" is a whole folder
+
+[progress]
+plans = ["docs/superpowers/plans/*.md", "specs/*/*-sdd-plan.md"]   # plan files the progress page lists (the second is where the bridge saves its plan)
+plans_exclude = ["*review*"]              # globs removed from `plans`
+specs = ["specs/*/"]                      # spec folders
+ignore_branches = []                      # branch globs the page leaves out
+other_pages = []                          # tracked files with the page's name that are not a second log
+page = "progress.md"                      # the page file, relative to the tree the command runs in
+plan_dir = "docs/superpowers/plans"       # where `orchkit progress add` puts plan files
+done_page = "docs/progress-done.md"       # one line per finished plan; a plan listed here counts as done
+overview = "roadmap.md"              # the generated page for people
+
+[red_run]
+pattern = '^\[FAIL\] '                    # SAMPLE value, not the default (none): a regex the output of a runner no built-in profile (pytest, go, cargo, jest, vitest, bats) reads must match
+
+[paths]
+allow_outside = []                        # globs of paths a handoff may name outside the repository root; [] allows none

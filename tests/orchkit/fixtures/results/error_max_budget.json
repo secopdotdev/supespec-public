@@ -1,0 +1,1 @@
+{"_note": "synthetic: built from the documented ResultMessage fields, never observed", "type": "result", "subtype": "error_max_budget_usd", "is_error": true, "api_error_status": null, "terminal_reason": "max_budget", "num_turns": 31, "result": null, "session_id": "11111111-1111-4111-8111-111111111111", "total_cost_usd": 5.01, "permission_denials": []}

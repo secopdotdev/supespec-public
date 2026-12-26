@@ -1,0 +1,14 @@
+Status: DONE
+Built the fixture feature.
+Line 3 of the reply.
+Line 4 of the reply.
+Line 5 of the reply.
+Line 6 of the reply.
+Line 7 of the reply.
+Line 8 of the reply.
+Line 9 of the reply.
+Line 10 of the reply.
+Line 11 of the reply.
+Line 12 of the reply.
+Line 13 of the reply, one over the cap.
+Report: tests/fixtures/validate-report/reply/impl.md

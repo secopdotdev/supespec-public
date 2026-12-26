@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# scripts/t: targeted pytest run for Claude and humans.
+# Prints only the tail, keeps the full log in .test-logs/, exits with pytest's own status.
+set -uo pipefail
+root="$(git rev-parse --show-toplevel)" || exit 2
+cd "$root" || exit 2
+mkdir -p .test-logs
+log=".test-logs/t-$(date +%Y%m%dT%H%M%S)-$$.log"
+# Short per-run basetemp: avoids Unix-socket path-length failures and collisions between concurrent runs.
+# It is also outside the repo, so test temp dirs have no repo CLAUDE.md above them.
+base="$(mktemp -d /tmp/pt.XXXXXX)" || exit 2
+trap 'rm -rf -- "$base"' EXIT
+# Default is `python3 -m pytest` (this repo has no venv, uv or pyproject;
+# a bare `python` is missing on some Linux hosts). Override with PYTEST=... if needed.
+# The whole suite runs on xdist workers when xdist is installed (never required); a targeted run, or one that
+# already names -n, is left as asked. T_WORKERS sets the count (default: one per core).
+whole=0 counted=0 workers=()
+for arg in "$@"; do
+  case "$arg" in
+    tests | tests/) whole=1 ;;
+    -n | -n?* | --numprocesses*) counted=1 ;;
+  esac
+done
+if [ "$whole$counted" = 10 ] && "${T_PYTHON:-python3}" -c 'import xdist' >/dev/null 2>&1; then
+  workers=(-n "${T_WORKERS:-auto}")
+fi
+${PYTEST:-python3 -m pytest} -q --tb=short --basetemp="$base" ${workers[@]+"${workers[@]}"} "$@" >"$log" 2>&1
+rc=$?
+tail -n "${T_TAIL:-80}" "$log"
+printf '\n[t] exit=%d log=%s\n' "$rc" "$log"
+exit "$rc"

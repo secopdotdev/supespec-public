@@ -1,0 +1,16 @@
+{
+  "_comment": "Example only: the plugin registers three hooks in hooks/hooks.json (the Bash wait-guard, the SessionStart resume line and the watcher hook), none of them this one. Merge into a project's .claude/settings.json to pilot. It exits at once unless ORCHKIT_ROLE is set, prints at most one line, and only for an open finding it has not shown yet. It reads the findings ledger and never runs the detector. Needs `orchkit` on PATH.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -n \"${ORCHKIT_ROLE:-}\" ] || exit 0; orchkit finding next 2>/dev/null; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

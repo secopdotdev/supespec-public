@@ -1,0 +1,87 @@
+#!/bin/sh
+# Stub tmux. Appends every call's argv to FAKE_TMUX_LOG, each argument followed by a NUL byte and the call by one
+# more NUL, so an argument holding newlines survives. It keeps the live session names, one per line, in
+# FAKE_TMUX_SESSIONS: `has-session -t =NAME` exits 0 when NAME is listed and 1 otherwise; `new-session -d -s NAME`
+# adds NAME and exits FAKE_TMUX_RC (default 0). `new-window` does the same without a name. With `-P` both start the
+# command after `--` in its own session (in the `-c` folder, /usr/bin/setsid) and print `<pid> %0`, as tmux does;
+# without `-P` they start nothing. `capture-pane` prints the file FAKE_TMUX_PANE when set.
+# `-P` prints only once the command leads its own session, as a real pane does, and is idle: it (or a child of it) is
+# `sleep`, or it has ended. So what a stub claude records is complete when the caller reads it. After about 10 s it
+# prints anyway.
+if [ -n "$FAKE_TMUX_LOG" ]; then
+  for a in "$@"; do printf '%s\0' "$a" >> "$FAKE_TMUX_LOG"; done
+  printf '\0' >> "$FAKE_TMUX_LOG"
+fi
+sessions="${FAKE_TMUX_SESSIONS:-/dev/null}"
+
+settled() {  # $1 is the pane pid
+  read -r stat 2>/dev/null < "/proc/$1/stat" || return 0
+  comm=${stat#*\(}; comm=${comm%\)*}
+  set -- "$1" ${stat##*) }  # $2 state, $3 parent, $4 process group
+  if [ "$2" = Z ]; then return 0; fi
+  if [ "$4" != "$1" ]; then return 1; fi
+  if [ "$comm" = sleep ]; then return 0; fi
+  kids=""
+  read -r kids 2>/dev/null < "/proc/$1/task/$1/children"
+  for kid in $kids; do
+    comm=""
+    read -r comm 2>/dev/null < "/proc/$kid/comm"
+    if [ "$comm" = sleep ]; then return 0; fi
+  done
+  return 1
+}
+
+case "$1" in
+  has-session)
+    want=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-t" ]; then want="${2#=}"; fi
+      shift
+    done
+    if [ -f "$sessions" ]; then
+      while IFS= read -r line; do
+        if [ "$line" = "$want" ]; then exit 0; fi
+      done < "$sessions"
+    fi
+    echo "can't find session: $want" >&2
+    exit 1
+    ;;
+  new-session|new-window)
+    name=""; dir=""; report=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -s) name="$2"; shift 2 ;;
+        -c) dir="$2"; shift 2 ;;
+        -P) report=1; shift ;;
+        --) shift; break ;;
+        *) shift ;;
+      esac
+    done
+    rc="${FAKE_TMUX_RC:-0}"
+    if [ "$rc" != "0" ]; then
+      echo "tmux: server failed" >&2
+      exit "$rc"
+    fi
+    if [ -n "$name" ] && [ -n "$FAKE_TMUX_SESSIONS" ]; then
+      printf '%s\n' "$name" >> "$sessions"
+    fi
+    if [ -n "$report" ]; then
+      plain=""  # `##` in -c is one literal `#`, as tmux formats read it
+      while case "$dir" in *"##"*) true ;; *) false ;; esac; do plain="$plain${dir%%##*}#"; dir="${dir#*##}"; done
+      cd "$plain$dir" || exit 1
+      /usr/bin/setsid "$@" </dev/null >/dev/null 2>&1 &
+      pane=$!
+      tries=0
+      until settled "$pane" || [ "$tries" -ge 1000 ]; do /bin/sleep 0.01; tries=$((tries + 1)); done
+      printf '%s %%0\n' "$pane"
+    fi
+    exit 0
+    ;;
+  capture-pane)
+    if [ -n "$FAKE_TMUX_PANE" ]; then
+      while IFS= read -r line; do printf '%s\n' "$line"; done < "$FAKE_TMUX_PANE"
+    fi
+    exit 0
+    ;;
+esac
+exit 0

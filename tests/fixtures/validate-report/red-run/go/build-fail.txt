@@ -1,0 +1,4 @@
+# example.com/toy [example.com/toy.test]
+./toy_test.go:6:12: undefined: Add
+FAIL	example.com/toy [build failed]
+FAIL

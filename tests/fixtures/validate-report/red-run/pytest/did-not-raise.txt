@@ -1,0 +1,12 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_________________________________ test_raises __________________________________
+
+    def test_raises():
+>       with pytest.raises(AttributeError):
+E       Failed: DID NOT RAISE AttributeError
+
+t_raises.py:4: Failed
+=========================== short test summary info ============================
+FAILED t_raises.py::test_raises - Failed: DID NOT RAISE AttributeError
+1 failed in 0.02s

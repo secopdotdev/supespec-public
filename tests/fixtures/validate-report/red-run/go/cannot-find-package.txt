@@ -1,0 +1,7 @@
+--- FAIL: TestAdd (0.00s)
+    toy_test.go:7: Add(1, 2) = 0, want 3
+FAIL
+FAIL	example.com/toy	0.003s
+toy_test.go:5:2: cannot find package "example.com/toy/nothere" in any of:
+	/usr/local/go/src/example.com/toy/nothere (from $GOROOT)
+	/go/src/example.com/toy/nothere (from $GOPATH)

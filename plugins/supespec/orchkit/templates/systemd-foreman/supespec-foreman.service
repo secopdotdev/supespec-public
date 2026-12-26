@@ -1,0 +1,9 @@
+[Unit]
+Description=supespec foreman: start the next open plan of each listed project (no model call)
+
+[Service]
+Type=oneshot
+Environment=PATH=@PATH@
+# The tick may start the tmux server: it and its sessions must outlive this service.
+KillMode=process
+ExecStart=python3 -I %h/.local/share/orchkit/run-installed.py super tick --all-projects

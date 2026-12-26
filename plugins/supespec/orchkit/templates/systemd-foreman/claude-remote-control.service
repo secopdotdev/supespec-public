@@ -1,0 +1,11 @@
+[Unit]
+Description=claude remote-control: sessions started from the Claude app
+
+[Service]
+WorkingDirectory=%h/dev
+ExecStart=%h/.local/bin/claude remote-control
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target

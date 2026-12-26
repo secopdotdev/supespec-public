@@ -1,0 +1,13 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+__________ test_name_in_the_handler_for_a_known_key_after_retry_xxxx ___________
+
+    def test_name_in_the_handler_for_a_known_key_after_retry_xxxx():
+>       undefined_thing()
+        ^^^^^^^^^^^^^^^
+E       NameError: name 'undefined_thing' is not defined
+
+t_n.py:2: NameError
+=========================== short test summary info ============================
+FAILED t_n.py::test_name_in_the_handler_for_a_known_key_after_retry_xxxx - Na...
+1 failed in 0.02s

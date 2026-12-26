@@ -1,0 +1,4 @@
+Status: DONE_WITH_CONCERNS
+Built the fixture feature; two rulings are open.
+Report: tests/fixtures/validate-report/rulings/impl.md
+Rulings needed: keep the legacy flag; drop the old alias

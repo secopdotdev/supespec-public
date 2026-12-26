@@ -1,0 +1,10 @@
+[Unit]
+Description=supespec watcher tick for @PROJECT@ (no model call)
+
+[Service]
+Type=oneshot
+WorkingDirectory=@PROJECT@
+Environment=PATH=@PATH@
+# The tick may start the tmux server: it and its sessions must outlive this service.
+KillMode=process
+ExecStart=@ORCHKIT@ super tick

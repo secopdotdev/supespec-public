@@ -1,0 +1,13 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+__________________________________ test_attr ___________________________________
+
+    def test_attr():
+>       assert a.missing() == 1
+               ^^^^^^^^^
+E       AttributeError: module 'src.a' has no attribute 'missing'
+
+t_attr.py:3: AttributeError
+=========================== short test summary info ============================
+FAILED t_attr.py::test_attr - AttributeError: module 'src.a' has no attribute...
+1 failed in 0.02s

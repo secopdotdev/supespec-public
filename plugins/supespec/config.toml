@@ -1,0 +1,22 @@
+# supespec vendor-version config. Ships inside the plugin; read only through
+# skills/flow/scripts/read-config (e.g. `read-config vendors.speckit.pin_sha`).
+# pin_sha is the git object the vendor is installed from: the peeled commit for Superpowers,
+# the annotated-tag object for Spec Kit (its tag v1.0.6 peels to commit
+# 96c9bd657bfd5de0d651a6165084932b7304ac99). A consumer comparing pin_sha against a commit SHA
+# must resolve the tag with `^{}` first.
+
+[vendors.superpowers]
+version = "7.0.2"
+pin_sha = "22f0b463e7a5e579904dd6211a520321035526f7"
+range = ">=7.0.0 <8.0.0"
+
+[vendors.speckit]
+version = "1.0.6"
+pin_sha = "d56d88323baf6f7f993178bc23faf4f6d1623c4b"
+range = ">=1.0.6 <2.0.0"
+
+# Optional orchkit keys (read from .supespec/orchkit.toml, not from this file). Shown here so the names are findable:
+# [red_run]
+# pattern = '^\[FAIL\] '        # a regex the output of a runner no built-in profile reads must match; unset by default
+# [paths]
+# allow_outside = []             # globs of paths a handoff may name outside the repository root

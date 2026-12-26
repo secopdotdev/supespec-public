@@ -1,0 +1,102 @@
+{
+  "schema": 3,
+  "brief": "Reply with the word ok. Do nothing else.",
+  "brief_tokens": 16,
+  "context": {
+    "cwd_chars": 96,
+    "plugin_root_chars": 78,
+    "config_dir_kind": "home",
+    "claude_md_sha256": [
+      "0d08e7f0fa3eafe035217d20e36434e44bf3026e2392cb11b5026e094e3302c1",
+      "d012fff6c590b0fdb035a8fa2caef1fa6cc715ed91ad11a77320126fa687040c"
+    ],
+    "measuring_config": {
+      "includeGitInstructions": false,
+      "skillListingBudgetFraction": 0.0001,
+      "syncClaudeAiSkills": false,
+      "skillOverrides": {
+        "find-docs": "name-only",
+        "code-review": "name-only",
+        "schedule": "name-only",
+        "loop": "name-only",
+        "workflow-authoring": "name-only",
+        "plugin-authoring": "off",
+        "fewer-permission-prompts": "off",
+        "simplify": "off",
+        "keybindings-help": "off",
+        "init": "off",
+        "security-review": "off",
+        "dataviz": "off",
+        "claude-api": "name-only",
+        "update-config": "name-only",
+        "run": "name-only"
+      }
+    }
+  },
+  "listing": {
+    "text_sha256": "40332eeeacbeaaef04ef8e1f6f0c73a007acf8f29666f2c565c5773b5c87ce3e",
+    "bytes": 1401,
+    "lines": 9,
+    "tokens": 619
+  },
+  "claude_md_tokens": {
+    "tokens": 1474
+  },
+  "roles": {
+    "auditor-opus": {
+      "file_sha256": "84c24e8d3d17e2c0ae6ff5b17673ba1e035d4a63c7e9d885a32eaed3522f2f21",
+      "omit_claude_md": true,
+      "first_request_tokens": 5961,
+      "preamble_tokens": 5945
+    },
+    "debugger-sonnet": {
+      "file_sha256": "3b2aac7cb498534fb7ac6c3990adb66b1693a6e00459f1dafd385c488f4ed5b3",
+      "omit_claude_md": true,
+      "first_request_tokens": 5188,
+      "preamble_tokens": 5172
+    },
+    "executor-haiku": {
+      "file_sha256": "f7d7bf62768bee965e8127591555d7c9b956571f37c91aee6452211304f09b4e",
+      "omit_claude_md": true,
+      "first_request_tokens": 5879,
+      "preamble_tokens": 5863
+    },
+    "executor-opus": {
+      "file_sha256": "67ef9675213e303a66fdbfe83c2db7102f272db88c7e2d1555b2aaf999254313",
+      "omit_claude_md": true,
+      "first_request_tokens": 5612,
+      "preamble_tokens": 5596
+    },
+    "executor-sonnet": {
+      "file_sha256": "9bff40b4bea0b5b046e294c49a3d2ced3ffa0b21ddbc53be4f9c45bc787687c0",
+      "omit_claude_md": true,
+      "first_request_tokens": 5880,
+      "preamble_tokens": 5864
+    },
+    "lookup-haiku": {
+      "file_sha256": "09ee65535cbed917504268c45580db336db4a6db51a5d0e07ded8c6963b300be",
+      "omit_claude_md": true,
+      "first_request_tokens": 5384,
+      "preamble_tokens": 5368
+    },
+    "orchestrator-sonnet": {
+      "file_sha256": "6f857957f77b082af95470b04358df1dfa72563fbb6fb7c88def1b29e9d69df8",
+      "omit_claude_md": true,
+      "first_request_tokens": 12197,
+      "preamble_tokens": 12181
+    },
+    "researcher-sonnet": {
+      "file_sha256": "53da07f016ed884f75a266ee1cafd39904b97bdb9d9eaad94f841aacd3bbdd4e",
+      "omit_claude_md": true,
+      "first_request_tokens": 5805,
+      "preamble_tokens": 5789
+    },
+    "reviewer-sonnet": {
+      "file_sha256": "99bf2d8f6e9d01cae33e1525c98d3fac14ed95f5bde1c252ec7e8343b60f946d",
+      "omit_claude_md": true,
+      "first_request_tokens": 5312,
+      "preamble_tokens": 5296
+    }
+  },
+  "figures_sha256": "0d79d921af32aee1ed9495353267516196df55fb9e98bebb7c021f4b13a915e4"
+}

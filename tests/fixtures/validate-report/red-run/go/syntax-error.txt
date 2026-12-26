@@ -1,0 +1,4 @@
+# example.com/toy [example.com/toy.test]
+./toy.go:3:11: syntax error: unexpected {, expected )
+FAIL	example.com/toy [build failed]
+FAIL

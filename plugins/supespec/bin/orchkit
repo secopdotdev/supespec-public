@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# orchkit launcher. Runs the plugin's copy of the package on Python 3.15, else 3.14, with
+# isolated mode (-I): PYTHONPATH and the working directory never reach sys.path. The package's
+# parent directory is put on sys.path explicitly, from this script's resolved location.
+set -u
+
+py=""
+for candidate in python3.15 python3.14; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    py="$candidate"
+    break
+  fi
+done
+if [ -z "$py" ]; then
+  echo "orchkit: needs Python 3.14 or newer (found: $(python3 --version 2>&1 || echo none))" >&2
+  exit 2
+fi
+
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+# exec: the Python process replaces this shell, so its parent is the caller. slot and merge-lock
+# own their claim by that parent pid; a child of a short-lived launcher shell would own nothing.
+exec "$py" -I -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from orchkit.cli import main
+sys.exit(main(sys.argv[2:]))' "$here" "$@"

@@ -1,0 +1,20 @@
+FF                                                                       [100%]
+=================================== FAILURES ===================================
+____________________________________ test_a ____________________________________
+
+    def test_a():
+>       assert 1 == 2
+E       assert 1 == 2
+
+t_both.py:2: AssertionError
+____________________________________ test_b ____________________________________
+
+    def test_b():
+>       from src.a import nope
+E       ImportError: cannot import name 'nope' from 'src.a' (/w/src/a.py)
+
+t_both.py:4: ImportError
+=========================== short test summary info ============================
+FAILED t_both.py::test_a - assert 1 == 2
+FAILED t_both.py::test_b - ImportError: cannot import name 'nope' from 'src.a...
+2 failed in 0.03s

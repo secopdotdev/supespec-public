@@ -1,0 +1,182 @@
+# The project standard: where each kind of file lives and what it is called. This is the only place a path is written.
+# Readers: orchkit/layout.py (`orchkit new`, `orchkit layout check|migrate|map`), the progress commands, the skills, and
+# Super-doctrine's doc-map.tsv, which `orchkit layout map` generates.
+#
+# place     folder from the project root; {topic} is the topic in lower case with hyphens
+# name      file name; {date} YYYY-MM-DD (local), {topic}, {number} four digits, next free
+# also      other exact names that are right in that folder
+# template  file in orchkit/templates/docs/
+# writer    who creates it
+# fixed_by  the tool that owns the path: never rename it here
+# old       places it used to live; `layout migrate` empties them
+# words     last word of a file name, or a frontmatter `type`, that marks the kind
+# note      one line the map states beside the type
+version = 1
+
+# Guidance lines at the top of the generated map.
+notes = [
+  "One canonical copy: link, never duplicate. Lower case with hyphens; dates local. Create with `orchkit new <type> <topic>`.",
+  "A topic is a subfolder of its type folder, never a new folder or loose file under docs/. A worktree branch writes in its own folders, never main's.",
+  "Header status: open, done or `replaced by <path>`. A replaced doc stays; first line below its frontmatter: `Superseded by <path>.`",
+  "Before done, move out of scratch what a later agent or the operator must find, then delete the scratch, except what a report cites. Never a plan, spec, research, review, finding, handoff or evidence in .scratch, /tmp or a worktree root: a hook blocks it.",
+]
+
+[types.plan]
+place = "docs/superpowers/plans"
+name = "{date}-{topic}.md"
+also = ["small-changes.md"]
+template = "plan.md"
+writer = "superpowers:writing-plans, orchkit progress add"
+fixed_by = "Superpowers"
+old = ["docs/plans", "docs/plan", "plans"]
+words = ["plan", "plans"]
+
+[types.design]
+place = "docs/superpowers/specs"
+name = "{date}-{topic}-design.md"
+template = "design.md"
+writer = "superpowers:brainstorming"
+fixed_by = "Superpowers"
+old = ["docs/design", "docs/designs"]
+words = ["design"]
+
+[types.spec]
+place = "specs/{number3}-{topic}"
+files = ["spec.md", "plan.md", "tasks.md", "contracts/"]
+writer = "Spec Kit"
+fixed_by = "Spec Kit"
+unit = true  # the folder is Spec Kit's: nothing inside it is judged or moved
+
+[types.constitution]
+place = ".specify/memory"
+name = "constitution.md"
+writer = "Spec Kit"
+fixed_by = "Spec Kit"
+
+[types.handoff]
+place = "docs/handoffs"
+name = "{date}-{topic}.md"
+template = "handoff.md"
+writer = "the session that stops"
+old = ["docs/handoff", "handoffs", "handoff"]
+old_files = ["HANDOFF.md"]
+words = ["handoff", "handoffs"]
+
+[types.review]
+place = "docs/reviews"
+name = "{date}-{topic}-review.md"
+template = "review.md"
+writer = "reviewer-sonnet, auditor-opus"
+old = ["docs/review", "reviews", "docs/superpowers/plans/reviews", "docs/superpowers/specs/reviews"]
+old_nested = ["reviews"]  # a folder of this name anywhere under docs/
+words = ["review", "reviews"]
+
+[types.ledger]
+place = "docs/reviews"
+name = "{date}-{topic}-ledger.md"
+writer = "the session running the plan"
+words = ["ledger"]
+
+[types.rulings]
+place = "docs/reviews"
+name = "{date}-{topic}-rulings.md"
+writer = "orchkit progress refresh"
+words = ["rulings"]
+
+[types.research]
+place = "docs/research/{topic}"
+name = "{date}-{topic}.md"
+template = "research.md"
+writer = "researcher-sonnet"
+note = "`sources/` and `evidence/` go inside the topic folder"
+old = ["research"]
+unit = true  # a topic folder moves whole; its sources/, evidence/ and prototypes keep their names
+words = ["research"]
+
+[types.decision]
+place = "docs/decisions"
+name = "{number}-{topic}.md"
+also = ["operator-rulings.md", "RESERVED.tsv"]
+note = "Proposed until merge, then Accepted; updated if replaced"
+template = "decision.md"
+writer = "the main session"
+old = ["adr", "docs/adr", "docs/adrs", "decisions"]
+words = ["decision"]
+
+[types.rca]
+place = "docs/rca"
+name = "{date}-{topic}.md"
+template = "rca.md"
+writer = "debugger-sonnet, auditor-opus"
+old = ["rca", "docs/rcas"]
+words = ["rca"]
+
+[types.acceptance]
+place = "docs/acceptance"
+name = "{date}-{topic}.md"
+template = "acceptance.md"
+writer = "the main session"
+old = ["acceptance"]
+words = ["acceptance"]
+
+[types.finding]
+place = "docs/findings"
+name = "{topic}.md"
+template = "finding.md"
+writer = "any session"
+old = ["findings", "finding", "docs/finding"]
+words = ["finding"]
+
+[types.contract]
+place = "docs/contracts"
+name = "{topic}.md"
+writer = "the main session"
+old = ["contracts"]  # moved only when every file in it is Markdown: elsewhere `contracts/` can be code
+words = ["contract"]
+
+# One fixed file each.
+[files]
+intent = "INTENT.md"
+instructions = "CLAUDE.md"
+readme = "README.md"
+progress = "progress.md"
+overview = "roadmap.md"             # generated
+done = "docs/progress-done.md"      # generated
+config = ".supespec/orchkit.toml"
+project_rules = ".supespec/project-rules.md"
+
+[generated]
+files = ["roadmap.md", "docs/progress-done.md"]
+
+# A plan run keeps its own copies beside Superpowers' run files, because one checkout can hold several runs.
+# A project-wide one goes in .supespec/.
+[state]
+names = ["STATE.md", "QUESTIONS.md", "ANSWERS.md"]
+run = ".superpowers/sdd/{run}"
+project = ".supespec"
+
+[folders]
+scratch = ".scratch/{task}"
+worktrees = ".claude/worktrees/{name}"
+tests = "tests"
+runs = ".superpowers/sdd/{run}"
+
+[instructions]
+worktrees = "Worktrees go in `.claude/worktrees/<name>/`, never `.worktrees/`."
+
+# Commands a person or a session runs. An executable file directly in scripts/ is a command; a module it imports is not.
+# A shipped tool follows its language's own layout (src/<package>/cli.py) and is not judged.
+[commands]
+place = "scripts"
+name = "{verb}-{object}"
+standard = ["setup", "test", "lint", "build", "run", "deploy"]
+verbs = ["add", "apply", "backup", "bench", "build", "bump", "check", "clean", "collect", "compare", "copy", "create", "deploy", "diff", "export", "fetch", "find", "fix", "format", "generate", "import", "install", "lint", "list", "measure", "migrate", "move", "open", "probe", "prove", "publish", "read", "release", "remove", "render", "report", "restart", "restore", "rotate", "run", "scan", "seed", "send", "setup", "show", "start", "stop", "sync", "test", "update", "validate", "verify", "watch", "write"]
+
+# Never judged, moved or rewritten. A folder of one of these names at any depth.
+[skip]
+dirs = [".git", ".github", ".claude", ".codex", ".specify", ".planning", ".superpowers", ".supespec", ".scratch", ".claude-plugin", "node_modules", "vendor", "vendored", "third_party", "archive", "templates", "template", "plugins", "plugin", "skills", "agents", "commands", "hooks", "doctrine", "tests", "test", "fixtures", "__fixtures__", "testdata", "evidence", "sources", "dist", "build"]
+prefixes = ["scratch-", "vendor-"]
+suffixes = ["-evidence"]
+# Skipped folders that hold a document's material: one directly under an old place moves whole with it.
+supporting = ["evidence", "sources"]  # and every name with a suffix above
+names = ["README.md", "CLAUDE.md", "AGENTS.md", "SKILL.md", "MEMORY.md", "index.md", "progress.md"]

@@ -1,0 +1,1 @@
+{"type": "result", "subtype": "success", "is_error": false, "api_error_status": null, "terminal_reason": "completed", "stop_reason": "end_turn", "num_turns": 7, "result": "REPORT.md written", "session_id": "55555555-5555-4555-8555-555555555555", "total_cost_usd": 0.42, "permission_denials": []}

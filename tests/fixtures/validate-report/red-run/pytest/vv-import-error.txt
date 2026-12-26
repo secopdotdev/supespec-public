@@ -1,0 +1,20 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.1.1, pluggy-1.6.0 -- /usr/bin/python3
+rootdir: /w
+plugins: anyio-4.14.1, mock-3.15.1, respx-0.23.1, xdist-3.8.0, asyncio-1.4.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 1 item
+
+t_m.py::test_imp_in_the_handler_for_a_known_key_after_retry_xx FAILED    [100%]
+
+=================================== FAILURES ===================================
+____________ test_imp_in_the_handler_for_a_known_key_after_retry_xx ____________
+
+    def test_imp_in_the_handler_for_a_known_key_after_retry_xx():
+>       from src.a import missing_name
+E       ImportError: cannot import name 'missing_name' from 'src.a' (/w/src/a.py)
+
+t_m.py:5: ImportError
+=========================== short test summary info ============================
+FAILED t_m.py::test_imp_in_the_handler_for_a_known_key_after_retry_xx - ImportError: cannot import name 'missing_name' from 'src.a' (/w/src/a.py)
+============================== 1 failed in 0.03s ===============================

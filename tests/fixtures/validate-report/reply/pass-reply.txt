@@ -1,0 +1,6 @@
+Status: DONE
+Built the fixture feature.
+Files: src/a.py
+Check: python3 -m pytest tests/ -q gave 12 passed.
+Gate: passed.
+Report: tests/fixtures/validate-report/reply/impl.md

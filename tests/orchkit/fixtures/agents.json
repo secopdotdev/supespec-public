@@ -1,0 +1,5 @@
+[
+  {"pid": 4101, "cwd": "/work/proj-a/src", "kind": "interactive", "startedAt": 1794670949665, "sessionId": "11111111-aaaa-4bbb-8ccc-000000000001", "name": "alpha", "status": "busy"},
+  {"pid": 4102, "cwd": "/work/proj-b", "kind": "interactive", "startedAt": 1794697230492, "sessionId": "11111111-aaaa-4bbb-8ccc-000000000002", "name": "beta", "status": "idle"},
+  {"pid": 4103, "cwd": "/work/proj-c", "kind": "interactive", "startedAt": 1794721356703, "sessionId": "11111111-aaaa-4bbb-8ccc-000000000003", "name": "alpha", "status": "idle"}
+]

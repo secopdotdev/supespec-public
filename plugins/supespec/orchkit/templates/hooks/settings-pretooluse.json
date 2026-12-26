@@ -1,0 +1,10 @@
+{
+  "_comment": "Only for a project that does not install the supespec plugin: the plugin already registers this guard, so adding this entry beside it runs the guard twice.",
+  "matcher": "Bash",
+  "hooks": [
+    {
+      "type": "command",
+      "command": "python3 \"$HOME/.claude/hooks/orchkit-bash-wait-guard.py\""
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+# example.com/toy
+toy_test.go:5:2: no required module provides package example.com/toy/nothere; to add it:
+	go get example.com/toy/nothere
+FAIL	example.com/toy [setup failed]
+FAIL

@@ -1,0 +1,20 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.1.1, pluggy-1.6.0 -- /usr/bin/python3
+rootdir: /w
+plugins: anyio-4.14.1, mock-3.15.1, respx-0.23.1, xdist-3.8.0, asyncio-1.4.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 1 item
+
+t_valerr.py::test_v FAILED                                               [100%]
+
+=================================== FAILURES ===================================
+____________________________________ test_v ____________________________________
+
+    def test_v():
+>       int("x")
+E       ValueError: invalid literal for int() with base 10: 'x'
+
+t_valerr.py:2: ValueError
+=========================== short test summary info ============================
+FAILED t_valerr.py::test_v - ValueError: invalid literal for int() with base 10: 'x'
+============================== 1 failed in 0.03s ===============================

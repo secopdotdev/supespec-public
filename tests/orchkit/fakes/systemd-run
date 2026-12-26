@@ -1,0 +1,15 @@
+#!/bin/sh
+# Stub systemd-run: records its argv (one per line) to FAKE_SD_ARGV, drops its own options up to
+# the command, and runs the command in place (the real tool does the same for a scope).
+if [ -n "$FAKE_SD_ARGV" ]; then
+  for a in "$@"; do printf '%s\n' "$a"; done > "$FAKE_SD_ARGV"
+fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --user|--scope|--quiet) shift ;;
+    -p) shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+exec "$@"

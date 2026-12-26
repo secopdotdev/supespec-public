@@ -1,0 +1,90 @@
+{
+  "schema": 1,
+  "total_words": 5686,
+  "note": "Model and effort live in the routing map, not here. Each phrase is taken from the spec's Required body phrases column and is matched case-insensitively against the body with backticks removed. inherits adds that agent's phrases; probe_inputs names what the agent's input contract needs beyond the generic live-dispatch brief (failed_attempt, date, question, reproduction, worktree), read by doctor live-dispatch; numbered_steps and approach_bullets_max are structural checks; maxTurns null means the key is absent; autoCompactWindow is set only on the Haiku rows and absent elsewhere. Word targets reset to the current body counts: operator accepted agent growth 2026-11-17; reset again for supespec 0.6.0 (test-first, scope extension, executor and reviewer rules, validate-report flags) and for the 0.6.0 routing change (locked-test build moves to executor-sonnet; red-run evidence rule).",
+  "agents": {
+    "reviewer-sonnet": {
+      "tools": ["Read", "Grep", "Glob", "Bash", "Write"],
+      "omitClaudeMd": true,
+      "maxTurns": 120,
+      "template": "report-review.md",
+      "words": 706,
+      "phrases": ["review a sha", ".scratch/review-<name>/", "blocking rows carry $ command", "zero findings", "proportion class", "keep going", "real check"]
+    },
+    "auditor-opus": {
+      "tools": ["Read", "Grep", "Glob", "Bash", "Write", "WebFetch", "WebSearch"],
+      "omitClaudeMd": true,
+      "maxTurns": null,
+      "template": "report-review.md",
+      "root_cause_template": "task-handoff.md",
+      "words": 553,
+      "phrases": ["attack-driven", "Attacks: none enumerated", "status line is completion", "Mode: root-cause", "reproduces", "proves the cause", "Task Handoff"]
+    },
+    "executor-haiku": {
+      "tools": ["Read", "Grep", "Glob", "Bash", "Edit", "Write"],
+      "omitClaudeMd": true,
+      "maxTurns": 40,
+      "autoCompactWindow": 100000,
+      "template": "report-implement.md",
+      "probe_inputs": ["worktree"],
+      "words": 692,
+      "numbered_steps": true,
+      "phrases": ["pwd check", "real check before DONE", "NEEDS_CONTEXT", "breach list", "bare git stash", "force-add"]
+    },
+    "executor-sonnet": {
+      "tools": ["Read", "Grep", "Glob", "Bash", "Edit", "Write"],
+      "omitClaudeMd": true,
+      "maxTurns": 250,
+      "template": "report-implement.md",
+      "probe_inputs": ["worktree"],
+      "words": 727,
+      "phrases": ["declared under scope extension", "own tests", "single process", "3 hand mutants", "6-minute stall", "pwd check"]
+    },
+    "executor-opus": {
+      "tools": ["Read", "Grep", "Glob", "Bash", "Edit", "Write"],
+      "omitClaudeMd": true,
+      "maxTurns": null,
+      "template": "report-implement.md",
+      "probe_inputs": ["failed_attempt", "worktree"],
+      "words": 587,
+      "phrases": ["failed-execution ladder", "default SDD path", "Task Handoff", "change approach inside named files", "never a starting seat"]
+    },
+    "lookup-haiku": {
+      "tools": ["Read", "Grep", "Glob", "Bash", "WebFetch", "WebSearch", "Write"],
+      "omitClaudeMd": true,
+      "maxTurns": 40,
+      "autoCompactWindow": 100000,
+      "template": "report-research.md",
+      "probe_inputs": ["date"],
+      "words": 414,
+      "phrases": ["beside searches", "plan check", "pre-pass"]
+    },
+    "researcher-sonnet": {
+      "tools": ["Read", "Grep", "Glob", "Bash", "WebFetch", "WebSearch", "Write"],
+      "omitClaudeMd": true,
+      "maxTurns": 250,
+      "template": "report-research.md",
+      "probe_inputs": ["question", "date"],
+      "words": 500,
+      "phrases": ["claims table", "claim / source / kind / status", "recommendation section"]
+    },
+    "debugger-sonnet": {
+      "tools": ["Read", "Grep", "Glob", "Bash", "Write"],
+      "omitClaudeMd": true,
+      "maxTurns": 120,
+      "template": "report-diagnose.md",
+      "probe_inputs": ["reproduction"],
+      "words": 556,
+      "phrases": ["first diagnosis that feeds a fix", "not the root-cause seat", "moves symptom", "silences check", "special-cases input", "retry/sleep/broader catch", "reproduce first", "scratch copy only", "Cause: proven|unproven", "reflog count"]
+    },
+    "orchestrator-sonnet": {
+      "tools": ["Agent", "SendMessage", "TaskStop", "Read", "Grep", "Glob", "Bash", "Edit", "Write", "Skill"],
+      "omitClaudeMd": true,
+      "maxTurns": null,
+      "template": "report-orchestrate.md",
+      "words": 951,
+      "approach_bullets_max": 12,
+      "phrases": ["seats only via resolve-route", "resolve-route limits", "four brief fields", "progress note", "resume at most 2", "Rulings I made", "context signal", "doctor audit-dispatch", "reference/review-protocol.md"]
+    }
+  }
+}

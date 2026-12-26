@@ -1,0 +1,37 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(bash *skills/flow/scripts/flow-next*)",
+      "Bash(bash *routing/resolve-route*)",
+      "Bash(grep:*)",
+      "Bash(awk:*)",
+      "Bash(git:*)",
+      "Bash(command -v *)",
+      "Bash(ls *)",
+      "Bash(cat *)",
+      "Bash(head *)",
+      "Bash(tail *)",
+      "Bash(sed *)",
+      "Bash(mkdir *)",
+      "Bash(mktemp -d*)",
+      "Bash(supespec-tick *)",
+      "Bash(.specify/scripts/bash/*)",
+      "Bash(bash .specify/scripts/bash/*)",
+      "Bash(specify *)",
+      "Bash(sleep *)",
+      "Bash(python3 *)",
+      "Bash(bash *subagent-driven-development/scripts/*)",
+      "Bash(*/subagent-driven-development/scripts/*)",
+      "Bash(cd *)",
+      "Bash(echo *)",
+      "Bash(pwd*)",
+      "Bash(test *)",
+      "Bash(wc *)",
+      "Bash(find *)",
+      "Bash(orchkit *)",
+      "Bash(${CLAUDE_PLUGIN_ROOT}/bin/orchkit *)",
+      "Read(~/.claude/plugins/cache/*/supespec/**)",
+      "Read(~/.claude/plugins/cache/*/superpowers/*/skills/**)"
+    ]
+  }
+}

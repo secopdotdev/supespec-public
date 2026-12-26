@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Print one key from the plugin's vendor-version config: read-config vendors.superpowers.version
+# The config is ${CLAUDE_PLUGIN_ROOT}/config.toml; without CLAUDE_PLUGIN_ROOT it is found relative to this script.
+# This is the only place the file is parsed. Exit 1 with a message on a missing key, file or empty file.
+# Needs Python 3.11+ (tomllib).
+set -uo pipefail
+if [ -z "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+    CLAUDE_PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+fi
+exec python3 -I -c '
+import sys, tomllib
+path, key = sys.argv[1], sys.argv[2:]
+if len(key) != 1:
+    sys.exit("read-config: usage: read-config <dotted.key>")
+try:
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+except FileNotFoundError:
+    sys.exit(f"read-config: config file not found: {path}")
+except (tomllib.TOMLDecodeError, OSError) as e:
+    sys.exit(f"read-config: cannot read {path}: {e}")
+if not data:
+    sys.exit(f"read-config: config file is empty: {path}")
+v = data
+for part in key[0].split("."):
+    if not isinstance(v, dict) or part not in v:
+        sys.exit(f"read-config: key not found: {key[0]} (in {path})")
+    v = v[part]
+if isinstance(v, (dict, list)):
+    sys.exit(f"read-config: key is not a scalar: {key[0]}")
+print(v)
+' "$CLAUDE_PLUGIN_ROOT/config.toml" "$@"

@@ -1,0 +1,946 @@
+[
+ {
+  "id": "log93-self-matching-until",
+  "expect": "refuse",
+  "rules": [
+   1,
+   2
+  ],
+  "source": "docs/orchestration/supespec-log.md:93",
+  "command": "until ! pgrep -f \"pytest -p readset2\"; do sleep 5; done"
+ },
+ {
+  "id": "log114-until-pgrep-tail",
+  "expect": "refuse",
+  "rules": [
+   1,
+   2
+  ],
+  "source": "docs/orchestration/supespec-log.md:114",
+  "reason": "the log shows '<task output>' as a placeholder; a path stands in",
+  "reconstructed": true,
+  "command": "until ! pgrep -f \"pytest CLAUDE/tests tests\" >/dev/null; do sleep 5; done; tail -c 3000 /tmp/task.output"
+ },
+ {
+  "id": "log92-bare-cat-redirect",
+  "expect": "refuse",
+  "rules": [
+   3
+  ],
+  "source": "docs/orchestration/supespec-log.md:92",
+  "command": "cat > /tmp/x"
+ },
+ {
+  "id": "log298-until-grep-words",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "docs/orchestration/supespec-log.md:298",
+  "reason": "the log shows '<task output>' as a placeholder; a path stands in",
+  "reconstructed": true,
+  "command": "until grep -qE 'passed|failed|error' /tmp/task.output; do sleep 5; done"
+ },
+ {
+  "id": "rca-bxgvj8fkq",
+  "expect": "refuse",
+  "rules": [
+   1,
+   2
+  ],
+  "source": "docs/orchestration/rca-2026-11-12-stale-tasks.md row 11",
+  "reason": "output path shortened to /tmp",
+  "reconstructed": true,
+  "command": "until [ -s /tmp/b1rzuw7pg.output ] && ! pgrep -f \"pytest tests/test_settings_page\"; do sleep 5; done"
+ },
+ {
+  "id": "rca-bwgk2gji8",
+  "expect": "refuse",
+  "rules": [
+   1,
+   2
+  ],
+  "source": "docs/orchestration/rca-2026-11-12-stale-tasks.md row 14",
+  "reason": "the word timeout sits inside the pgrep pattern, not in front of the loop (R-a)",
+  "command": "while pgrep -f \"timeout 170 .*test_page_style\"; do sleep 4; done"
+ },
+ {
+  "id": "rca-bz6bz440m",
+  "expect": "refuse",
+  "rules": [
+   1,
+   2
+  ],
+  "source": "docs/orchestration/rca-2026-11-12-stale-tasks.md row 15",
+  "reason": "the word timeout sits inside the pgrep pattern, not in front of the loop (R-a)",
+  "command": "while pgrep -f \"timeout 175 .*test_places_browser\"; do sleep 3; done"
+ },
+ {
+  "id": "rca-bmrqzdfy5",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "docs/orchestration/rca-2026-11-12-stale-tasks.md row 16",
+  "reason": "output path shortened to /tmp",
+  "reconstructed": true,
+  "command": "until grep -qE \"passed|failed|rror\" /tmp/b0ibaxoqa.output; do sleep 5; done"
+ },
+ {
+  "id": "built-until-false",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: the fire-proof command",
+  "command": "until false; do sleep 1; done"
+ },
+ {
+  "id": "built-timeout-inside-loop",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: R-a",
+  "reason": "timeout is inside the loop, not the command in front of it",
+  "command": "until timeout 5 grep -q done /tmp/f; do sleep 1; done"
+ },
+ {
+  "id": "built-bash-c-loop",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built",
+  "command": "bash -c 'while true; do sleep 1; done'"
+ },
+ {
+  "id": "built-while-pgrep-bracket-loop",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built",
+  "reason": "no timeout in front; the bracket form only fixes rule 2",
+  "command": "while pgrep -x claude >/dev/null; do sleep 2; done"
+ },
+ {
+  "id": "built-bare-python-stdin",
+  "expect": "refuse",
+  "rules": [
+   3
+  ],
+  "source": "built",
+  "command": "python3 -"
+ },
+ {
+  "id": "built-cat-append",
+  "expect": "refuse",
+  "rules": [
+   3
+  ],
+  "source": "built",
+  "command": "cat >> /tmp/notes.md"
+ },
+ {
+  "id": "built-pkill-self",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "built",
+  "command": "pkill -f my-server"
+ },
+ {
+  "id": "log114-safe-fix",
+  "expect": "allow",
+  "source": "docs/orchestration/supespec-log.md:114",
+  "reason": "the safe fix: timeout is the command in front of the loop",
+  "command": "timeout 600 bash -c 'until ! pgrep -f \"[p]ytest tests\"; do sleep 5; done'"
+ },
+ {
+  "id": "wait-sh",
+  "expect": "allow",
+  "source": "plan",
+  "command": "bash scripts/orch/wait.sh 270 /tmp/task.output"
+ },
+ {
+  "id": "log309-early-terminator",
+  "expect": "allow",
+  "source": "docs/orchestration/supespec-log.md:309",
+  "reason": "an early terminator is invisible to a static rule; blocked_shell covers it",
+  "command": "cat > task12.md <<'EOF'\n# Task 12\nbody\nEOF\nrest of the brief\nEOF"
+ },
+ {
+  "id": "python-heredoc",
+  "expect": "allow",
+  "source": "plan",
+  "command": "python3 - <<'PY'\nprint(1)\nPY"
+ },
+ {
+  "id": "echo-pipe-cat",
+  "expect": "allow",
+  "source": "plan",
+  "command": "echo x | cat > f"
+ },
+ {
+  "id": "cat-read",
+  "expect": "allow",
+  "source": "plan",
+  "command": "cat f"
+ },
+ {
+  "id": "python-c",
+  "expect": "allow",
+  "source": "plan",
+  "command": "python3 -c 'print(1)'"
+ },
+ {
+  "id": "while-read-file",
+  "expect": "allow",
+  "source": "plan",
+  "command": "while read -r l; do echo \"$l\"; done < list.txt"
+ },
+ {
+  "id": "pipe-while-read",
+  "expect": "allow",
+  "source": "plan",
+  "command": "git log --format=%H | while read h; do git show -s \"$h\"; done"
+ },
+ {
+  "id": "timeout-k-while",
+  "expect": "allow",
+  "source": "built",
+  "reason": "timeout with options is still the command in front of the loop",
+  "command": "timeout -k 5 600 bash -c 'while ! [ -f /tmp/done ]; do sleep 2; done'"
+ },
+ {
+  "id": "pgrep-bracket",
+  "expect": "allow",
+  "source": "built",
+  "command": "pgrep -af \"[p]ytest tests\" | head -3"
+ },
+ {
+  "id": "pgrep-exact-name",
+  "expect": "allow",
+  "source": "built",
+  "reason": "no -f: matches the process name only",
+  "command": "pgrep -x claude | wc -l"
+ },
+ {
+  "id": "python-stdin-devnull",
+  "expect": "allow",
+  "source": "built",
+  "command": "python3 - </dev/null"
+ },
+ {
+  "id": "cat-devnull-input",
+  "expect": "allow",
+  "source": "built",
+  "command": "cat > /tmp/x </dev/null"
+ },
+ {
+  "id": "loop-word-in-quotes",
+  "expect": "allow",
+  "source": "built",
+  "reason": "loop words inside a quoted argument are text",
+  "command": "echo \"wait until the loop ends; sleep 5\""
+ },
+ {
+  "id": "transcript-38",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "sleep 1; tail -c 300 .scratch/feature-x/baseline-out.txt; pgrep -f 'pytest tests/' | head -2"
+ },
+ {
+  "id": "transcript-430",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "git status --short | head; git log --oneline -1; grep -rln -- \"--serve\" tests/*.py tests/conftest.py 2>/dev/null | head -30; echo ---; pgrep -af 'run.py --serve' | head -20"
+ },
+ {
+  "id": "transcript-432",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "for p in $(pgrep -f 'run.py --serve --port'); do d=$(readlink /proc/$p/cwd 2>/dev/null); echo \"$p $d\"; done"
+ },
+ {
+  "id": "transcript-433",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "ps -o pid,cmd -p 2268 | cut -c1-120; pgrep -af \"pytest\" | grep -v pgrep | cut -c1-150 | head"
+ },
+ {
+  "id": "transcript-437",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "pgrep -af \"worktrees/editor-ui\" | grep -v pgrep | cut -c1-160 | head"
+ },
+ {
+  "id": "transcript-438",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "for p in $(pgrep -f 'run.py --serve --port'); do echo \"$p ppid=$(ps -o ppid= -p $p | tr -d ' ') cwd=$(readlink /proc/$p/cwd) exe_dir=$(tr '\\0' ' ' < /proc/$p/cmdline | cut -c1-90)\"; done 2>/dev/null | head -20; ls /home/user/dev/app/.scratch/memleak-rca/ 2>/dev/null"
+ },
+ {
+  "id": "transcript-459",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "sleep 3; pgrep -f \"merge-check-sandbox\" | head; pkill -f \"merge-check-sandbox/run.py --serve\" ; pkill -f \"suite.sh /home/user/dev/app/.claude/worktrees/merge-check-sandbox\"; pkill -f \"pytest.*merge-check-sandbox\"; sleep 2; pgrep -fa \"merge-check-sandbox\" | cut -c1-150 | head"
+ },
+ {
+  "id": "transcript-460",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "pgrep -fa \"merge-check-sandbox\" | cut -c1-150 | head"
+ },
+ {
+  "id": "transcript-513",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "for p in $(pgrep -f \"pytest tests/test_ui_sweep\" ); do echo \"$p $(readlink /proc/$p/cwd)\"; done; cd /home/user/dev/app/.claude/worktrees/sandbox-ui && git log --oneline -3 && git status --short | head; tail -n 4 .superpowers/sdd/2026-11-10-sandbox-ui/progress.md | cut -c1-300"
+ },
+ {
+  "id": "transcript-515",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "pgrep -af test_sp006 | cut -c1-120; f=/tmp/claude-1000/-home-user-dev-app/00000000-0000-4000-8000-000000000001/tasks; ls -la $f/bma5npw6g.output $f/b80ulk8ya.output 2>&1 | cut -c1-200; ps -o pid,args --ppid 3122858 | cut -c1-100"
+ },
+ {
+  "id": "transcript-516",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "git -C .claude/worktrees/dp-a3 status --short 2>&1 | head; git -C .claude/worktrees/dp-a3 log --oneline -1; pgrep -af \"find \" | grep -v pgrep | cut -c1-120 | head -3"
+ },
+ {
+  "id": "transcript-575",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "cd /home/user/dev/app; pgrep -af mcp-chrome-6ee4fab | grep -v pgrep | head -2; grep -rn -i 'X13' docs/specs/*plan* 2>/dev/null | head -5; grep -n -i -E 'custom|generic|unknown format' docs/format-support.md | head -15"
+ },
+ {
+  "id": "transcript-610",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "p=$(pgrep -f 'accept_source.py run demo-source' | head -1); cg=$(cut -d: -f3 /proc/$p/cgroup); d=/sys/fs/cgroup$cg; echo $cg; cat $d/memory.max $d/memory.current $d/memory.swap.current 2>/dev/null; grep -E '^(anon|file) ' $d/memory.stat; ps -o etimes=,stat=,pcpu= -p $p"
+ },
+ {
+  "id": "transcript-612",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "pgrep -af 'accept_source.py run demo-source' | cut -c1-80; pgrep -af 'demo-full-run' | grep -v pgrep | cut -c1-80; free -g | sed -n 2,3p"
+ },
+ {
+  "id": "transcript-631",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "cd /home/user/dev/app; pgrep -af \"pytest tests/\" | cut -c1-150; echo ---; tools/orchkit/bin/orchkit super launch --help 2>&1 | head -30; grep -n \"launch\" tools/orchkit/docs/supervisor.md | head -20"
+ },
+ {
+  "id": "transcript-635",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "sleep 45; pgrep -af \"pytest tests/\" | grep -v pgrep | cut -c1-120; ps --ppid 345475 -o pid,etime,args | cut -c1-120"
+ },
+ {
+  "id": "transcript-776",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "pgrep -f 'pytest -q -p no:cacheprovider -n 4' | wc -l; wc -l .scratch/orchkit/lmf-tests.txt .scratch/orchkit/dqb-tests.txt .scratch/orchkit/lmf-only.txt; head -3 .scratch/orchkit/lmf-tests.txt"
+ },
+ {
+  "id": "transcript-778",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "pgrep -f 'pytest -q -p no:cacheprovider -n 4' | xargs -r ps -o pid,args -p | cut -c1-100; grep -vxFf .scratch/orchkit/dqb-tests.txt .scratch/orchkit/lmf-tests.txt | while read t; do [ -f \"$t\" ] && echo $t; done > .scratch/orchkit/lmf-only.txt; wc -l < .scratch/orchkit/lmf-only.txt"
+ },
+ {
+  "id": "transcript-780",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "pgrep -fa pytest | cut -c1-140; git worktree list | grep scratch"
+ },
+ {
+  "id": "transcript-848",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "git status --short | wc -l; git status --short; pgrep -fa \"run.py --serve\" | wc -l"
+ },
+ {
+  "id": "transcript-881",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "cat docs/findings/live-validation-2026-11-01/evidence/sweep.log; ls docs/findings/live-validation-2026-11-01/evidence/sweep 2>/dev/null | wc -l; pgrep -f sweep.py | wc -l; tail -n 3 .scratch/lv2-logs/ui_smoke.txt; tail -n 2 .scratch/lv2-logs/node-summary.txt"
+ },
+ {
+  "id": "transcript-888",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "pkill -f \"sweep.py settings.html automation.html\"; sleep 2; pgrep -af \"python3 sweep\" | cut -c1-60 | sort | uniq -c"
+ },
+ {
+  "id": "transcript-892",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "pkill -f \"python3 sweep.py\"; sleep 2; pgrep -af \"python3 sweep\" | wc -l; cd /home/user/dev/app/docs/findings/live-validation-2026-11-01 && python3 explore.py runs.html | head -30"
+ },
+ {
+  "id": "transcript-898",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "cd /home/user/dev/app/.scratch/livecheck/lv2 && ls repo 2>&1 | head -12; ls repo/outputs 2>&1 | wc -l; ls repo/.env 2>&1; pgrep -af \"run.py --serve\" | grep -v pgrep | cut -c1-90"
+ },
+ {
+  "id": "transcript-933",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "pgrep -af \"[r]un.py --worker\" | cut -c1-120; echo \"workers: $(pgrep -f '[r]un.py --worker' | wc -l)\"; pgrep -af \"[w]orker\" | cut -c1-100"
+ },
+ {
+  "id": "transcript-936",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "curl -s -m 2 http://127.0.0.1:8791/api/health || echo stopped; pgrep -af \"serve --port 8791\" | grep -v pgrep || echo none"
+ },
+ {
+  "id": "transcript-937",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "cd /home/user/dev/app/.scratch; ls; cat serve-8792.log 2>&1 | tail; pgrep -af \"serve --port 8792\" | grep -v pgrep"
+ },
+ {
+  "id": "transcript-942",
+  "expect": "refuse",
+  "rules": [
+   2
+  ],
+  "source": "transcript",
+  "reason": "pgrep/pkill -f pattern appears in the command's own text",
+  "command": "pgrep -af \"python3 ui-click\" | grep -v pgrep; rm -f ui-click-report.json; python3 ui-click.py > ui-click-full.log 2>&1; tail -3 ui-click-full.log"
+ },
+ {
+  "id": "transcript-164",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "sed -n '/^```bash/,/^```$/p' docs/findings/topic/coverage.md | sed '1d;$d' | python3 - ; echo; git status --short | head -3; git grep -n 'config.get(\"SKIP_CHECKS\"' -- src run.py | head -3"
+ },
+ {
+  "id": "transcript-165",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "sed -n '/^python3 - <<.EOF.$/,/^EOF$/p' docs/findings/topic/coverage.md | sed '1d;$d' | python3 -; git status --short | head -3"
+ },
+ {
+  "id": "transcript-414",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "grep -oE \"^[A-Z0-9_]*(SMTP|MAIL|EMAIL)[A-Z0-9_]*=\" .env | sed 's/=$//' | while read k; do grep -qE \"^$k=.+\" .env && echo \"$k (set)\" || echo \"$k (empty)\"; done | head -40"
+ },
+ {
+  "id": "transcript-415",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "cd /home/user/dev/app && grep -oE \"^[A-Z0-9_]*(SMTP|MAIL|EMAIL)[A-Z0-9_]*=\" .env | sed 's/=$//' | while read k; do grep -qE \"^$k=.+\" .env && echo \"$k (set)\" || echo \"$k (empty)\"; done | head -40"
+ },
+ {
+  "id": "transcript-560",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "uptime -s; journalctl --list-boots --no-pager | tail -2; journalctl -b -1 -k --no-pager 2>/dev/null | grep -E 'Out of memory|oom-kill' | tail -3 | cut -c1-200; free -g | sed -n 2p; for p in $(pgrep -x claude); do echo \"$p $(cat /proc/$p/cgroup | cut -c1-120)\"; done"
+ },
+ {
+  "id": "transcript-578",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "cd /home/user/dev/app; echo \"- $(date +%H:%M) sweep: killed pid 772153, a stuck untimed 'until ! pgrep -f pytest' self-matching wait (87 min) from another project's Claude session (a second session). Feed 100 rows.\" >> .superpowers/sdd/controller/agents.md"
+ },
+ {
+  "id": "transcript-583",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "cd /home/user/dev/app; S=/tmp/claude-1000/-home-user-dev-app/00000000-0000-4000-8000-000000000001/scratchpad; while read d; do [ -n \"$d\" ] && [ -e \"$d\" ] && rm -rf -- \"$d\"; done < $S/del-list.txt; df -h / | tail -1"
+ },
+ {
+  "id": "transcript-593",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "cd /tmp/claude-1000/-home-user-dev-app/00000000-0000-4000-8000-000000000001/tasks/; cat brx8t30rq.output | head; grep -l brx8t30rq *.output 2>/dev/null | head -3; ps -u user -o pid,etimes,args | grep -E 'until|while|PENDING|wait.sh' | grep -v grep | cut -c1-200"
+ },
+ {
+  "id": "transcript-608",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "for p in 1485832 1549885 1581423; do ps -o args= -p $p | grep -o -E '(until|while)[^}]{0,200}' | head -1; done; ps -p 1394646 -o pid= || echo suite-gone; ls -t /home/user/dev/app/.claude/worktrees/site-wide-performance-2/.superpowers/sdd/*/ 2>/dev/null | head -3"
+ },
+ {
+  "id": "transcript-609",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "ps -o pid,stat,args -p 1485832,1549885,1581423 | cut -c1-60; pgrep -P 1485832 -a | head -3"
+ },
+ {
+  "id": "transcript-885",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "cd /home/user/dev/app/docs/findings/live-validation-2026-11-01 && ls ../../../.scratch/livecheck/lv2/sandbox/outputs/site/*.html | xargs -n1 basename | while read f; do [ -f evidence/sweep/$f.json ] || echo MISSING $f; done; grep -c . evidence/sweep.log"
+ },
+ {
+  "id": "transcript-928",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "cat sweep2b.log; cd sweep2 && python3 - <<'EOF'\nimport json,glob\nfor f in sorted(glob.glob(\"*.json\")):\n    for r in json.load(open(f)):\n        if r[\"result\"] in (\"gone\",\"FAIL\",\"EXC\",\"no-effect\",\"LINK-BAD\"): print(f[:-10],r[\"result\"],r[\"tag\"],r[\"name\"][:55],r.get(\"exc\",\"\")[:60])\nEOF"
+ },
+ {
+  "id": "transcript-42",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "WS=.superpowers/sdd/2026-11-04-feature-x && git rev-parse HEAD > $WS/fixbase-task6.txt && cat >> $WS/progress.md <<'EOF'\nTask 6: review IMPORTANT (I-1 first finding, I-2 second finding); fix round 1/1 dispatched (resume implementer)\nTask 6: parked — I-"
+ },
+ {
+  "id": "transcript-79",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "WS=.superpowers/sdd/2026-11-04-feature-x && cat >> $WS/progress.md <<'EOF'\nTask 24: review MINOR_ONLY (7 minors, task-24-review.md). Helper move: 0 differences in 1,000 cases.\nTask 24: Ruling: ratify the new endpoint (server computes the due items, cap 20, confirm text, "
+ },
+ {
+  "id": "transcript-139",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "W=.superpowers/sdd/2026-11-04-feature-x; cat > $W/branch-review-NARROWING.md <<'EOF'\n# Narrowing (2026-11-07): diff only, and do NOT re-certify code an Opus review already passed\nUse branch-diff2/ INSTEAD of branch-diff/ (same layout; INDEX.tsv column 2 says `full` or `delta-since-op"
+ },
+ {
+  "id": "transcript-153",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "SP=/tmp/claude-1000/-home-user-dev-app/00000000-0000-4000-8000-000000000003/scratchpad; cd $SP && cat >> gem.mjs <<'EOF'\nconst r=validate([\"#4d80ff\",\"#ecA21a\",\"#14b886\",\"#f2486e\",\"#a577ff\"].map(x=>x),{mode:\"dark\",surface});\nconsole.log(JSON.stringify(r,null,0).slice(0,1500));\nE"
+ },
+ {
+  "id": "transcript-180",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "cat >> /home/user/.claude/projects/-home-user-dev-app/memory/project_status.md <<'EOF'\n\n**2026-10-31 update:** the program is done and merged to LOCAL main only: tip 0a0a0a01, 5 commits ahead of origin/main (0a0a0a02), nothing pushed, the user is asked before any pu"
+ },
+ {
+  "id": "transcript-239",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "S=/tmp/claude-1000/-home-user-dev-app/00000000-0000-4000-8000-000000000002/scratchpad && mkdir -p $S && cat > $S/shot.py <<'EOF'\nimport sys\nfrom pathlib import Path\nfrom playwright.sync_api import sync_playwright\nout = Path(sys.argv[1]); files = sys.argv[2:]\nwith sync_playwrigh"
+ },
+ {
+  "id": "transcript-246",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "cat >> progress.md <<'EOF'\n\n## Pre-flight scan (table: preflight-scan.md, sections 1-5; reviewer-sonnet high, 1 blocker, 8 major, 12 minor, 6 serial flags)\nEvery recommended ruling in preflight-scan.md §1 and §5 is adopted as written, each carried into the named task's dispatch:\n- Ruling: X-01 isola"
+ },
+ {
+  "id": "transcript-260",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "for t in D1 F1; do git worktree add -q -b wave2-$t .claude/worktrees/w2-$t 0a0a0a03 && echo ok $t; done; cat >> .superpowers/sdd/2026-11-07-ui-shell/progress.md <<'EOF'\nWave 2a dispatched from 0a0a0a03 (A2, A4, E1 merged; A3 review pending): D1 (needs only A2+A4) and F1 (needs A2) in worktree"
+ },
+ {
+  "id": "transcript-274",
+  "expect": "allow",
+  "source": "transcript",
+  "command": "cat >> .superpowers/sdd/2026-11-07-ui-shell/progress.md <<'EOF'\nTask F1: review: Spec ✅ (one gap) Quality Approved with fixes — 2 Important (I-1 an exact-true rule untested, `!!v` mutant survives; I-2 a failure message still titled \"Error\", text gives no next step), 4 Minor. \n- Rul"
+ },
+ {
+  "id": "heredoc-body-loop",
+  "expect": "allow",
+  "source": "built: review fix",
+  "reason": "heredoc body is data: a loop in the body",
+  "command": "cat > f <<'EOF'\nuntil false; do sleep 1; done\nEOF"
+ },
+ {
+  "id": "heredoc-body-pgrep-self",
+  "expect": "allow",
+  "source": "built: review fix",
+  "reason": "heredoc body is data: a self-matching pgrep",
+  "command": "cat > f <<'EOF'\npgrep -f \"pytest tests\"\nEOF"
+ },
+ {
+  "id": "heredoc-body-cat-redirect",
+  "expect": "allow",
+  "source": "built: review fix",
+  "reason": "heredoc body is data: cat > text",
+  "command": "python3 - <<'PY'\nprint('cat > /tmp/x')\nPY\ncat <<'EOF' > g\ncat > /tmp/x\nEOF"
+ },
+ {
+  "id": "heredoc-body-dash-tabs",
+  "expect": "allow",
+  "source": "built: review fix",
+  "reason": "heredoc body is data: <<- strips tabs from the terminator",
+  "command": "cat <<-'EOF' > f\n\twhile true; do sleep 1; done\n\tEOF"
+ },
+ {
+  "id": "heredoc-then-loop",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: review fix",
+  "reason": "a loop after the terminator is code",
+  "command": "cat > f <<'EOF'\nbody\nEOF\nuntil false; do sleep 1; done"
+ },
+ {
+  "id": "heredoc-then-cat",
+  "expect": "refuse",
+  "rules": [
+   3
+  ],
+  "source": "built: review fix",
+  "reason": "a cat after the terminator is code",
+  "command": "cat > f <<'EOF'\nbody\nEOF\ncat > /tmp/x"
+ },
+ {
+  "id": "bash-heredoc-loop",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: review fix",
+  "reason": "bash reads its heredoc as code",
+  "command": "bash <<'EOF'\nuntil false; do sleep 1; done\nEOF"
+ },
+ {
+  "id": "bash-s-heredoc-loop",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: review fix",
+  "reason": "bash -s reads its heredoc as code",
+  "command": "bash -s <<EOF\nuntil false; do sleep 1; done\nEOF"
+ },
+ {
+  "id": "timeout-bash-heredoc-loop",
+  "expect": "allow",
+  "source": "built: review fix",
+  "reason": "timeout is the command in front",
+  "command": "timeout 5 bash <<'EOF'\nuntil false; do sleep 1; done\nEOF"
+ },
+ {
+  "id": "timeout-zero",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: review fix",
+  "reason": "duration 0 disables timeout",
+  "command": "timeout 0 bash -c 'until false; do sleep 1; done'"
+ },
+ {
+  "id": "timeout-infinity",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: review fix",
+  "reason": "duration infinity never fires",
+  "command": "timeout infinity bash -c 'until false; do sleep 1; done'"
+ },
+ {
+  "id": "setsid-loop",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: review fix",
+  "reason": "setsid does not bound the loop",
+  "command": "setsid bash -c 'until false; do sleep 1; done'"
+ },
+ {
+  "id": "cat-dash-redirect",
+  "expect": "refuse",
+  "rules": [
+   3
+  ],
+  "source": "built: review fix",
+  "reason": "- is stdin",
+  "command": "cat - > f"
+ },
+ {
+  "id": "cat-redirect-dash",
+  "expect": "refuse",
+  "rules": [
+   3
+  ],
+  "source": "built: review fix",
+  "reason": "- is stdin",
+  "command": "cat > f -"
+ },
+ {
+  "id": "cat-to-stderr",
+  "expect": "refuse",
+  "rules": [
+   3
+  ],
+  "source": "built: review fix",
+  "command": "cat >&2"
+ },
+ {
+  "id": "pgrep-posix-class",
+  "expect": "allow",
+  "source": "built: review fix",
+  "reason": "a valid ERE class must not print a Python warning",
+  "command": "pgrep -af '[[:digit:]]+zz'"
+ },
+ {
+  "id": "loop-counter-condition",
+  "expect": "allow",
+  "source": "built: T5 wait-guard rules",
+  "reason": "the loop's own condition compares a counter",
+  "command": "while [ $n -lt 60 ]; do sleep 5; n=$((n+1)); done"
+ },
+ {
+  "id": "loop-deadline-condition",
+  "expect": "allow",
+  "source": "built: T5 wait-guard rules",
+  "reason": "the loop's own condition compares a deadline",
+  "command": "until [ $(date +%s) -ge $end ]; do sleep 5; done"
+ },
+ {
+  "id": "long-timeout-foreground",
+  "expect": "allow",
+  "source": "built: T5 wait-guard rules",
+  "reason": "a long foreground command is never refused",
+  "command": "timeout 900 python3 -m pytest tests/ -q"
+ },
+ {
+  "id": "long-foreground-pytest",
+  "expect": "allow",
+  "source": "built: T5 wait-guard rules",
+  "reason": "a long foreground command is never refused",
+  "command": "python3 -m pytest tests/ -q"
+ },
+ {
+  "id": "loop-bare-increment",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: T5 wait-guard rules",
+  "reason": "an increment in the body is not a bound",
+  "command": "while true; do sleep 5; n=$((n+1)); done"
+ },
+ {
+  "id": "loop-body-break",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: T5 wait-guard rules",
+  "reason": "a bound checked in the body is refused; only the loop's own condition counts",
+  "command": "n=0; while true; do [ $n -ge 60 ] && break; sleep 5; n=$((n+1)); done"
+ },
+ {
+  "id": "loop-deadline-seconds",
+  "expect": "allow",
+  "source": "built: T5 fix round 1",
+  "reason": "$SECONDS is a deadline",
+  "command": "until (( SECONDS >= 300 )); do sleep 5; done"
+ },
+ {
+  "id": "loop-counter-incremented-in-body",
+  "expect": "allow",
+  "source": "built: T5 fix round 1",
+  "reason": "a counter the body assigns",
+  "command": "while (( n < 60 )); do sleep 5; ((n++)); done"
+ },
+ {
+  "id": "loop-counter-let",
+  "expect": "allow",
+  "source": "built: T5 fix round 1",
+  "reason": "a counter the body assigns",
+  "command": "while [ $n -lt 60 ]; do sleep 5; let n++; done"
+ },
+ {
+  "id": "loop-counter-plus-equals",
+  "expect": "allow",
+  "source": "built: T5 fix round 1",
+  "reason": "a counter the body assigns",
+  "command": "while (( n < 60 )); do sleep 5; ((n+=2)); done"
+ },
+ {
+  "id": "loop-and-with-a-bound",
+  "expect": "allow",
+  "source": "built: T5 fix round 1",
+  "reason": "&& keeps the bound",
+  "command": "while [ -f lock ] && [ $n -lt 60 ]; do sleep 5; n=$((n+1)); done"
+ },
+ {
+  "id": "loop-counter-never-assigned",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: T5 fix round 1",
+  "reason": "a counter compared but never assigned bounds nothing",
+  "command": "while [ $n -lt 60 ]; do sleep 5; done"
+ },
+ {
+  "id": "loop-pgrep-count-substitution",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: T5 fix round 1",
+  "reason": "a command substitution is never a bound",
+  "command": "while [ $(pgrep -c foo) -gt 0 ]; do sleep 5; done"
+ },
+ {
+  "id": "loop-wc-count-substitution",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: T5 fix round 1",
+  "reason": "a command substitution is never a bound",
+  "command": "while [ $(wc -l < f) -lt 100 ]; do sleep 5; done"
+ },
+ {
+  "id": "loop-or-in-condition",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: T5 fix round 1",
+  "reason": "any || makes the condition unbounded",
+  "command": "while [ -f lock ] || [ $n -lt 60 ]; do sleep 5; n=$((n+1)); done"
+ },
+ {
+  "id": "loop-arith-in-quoted-string",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: T5 fix round 1",
+  "reason": "a quoted string is not a comparison",
+  "command": "while grep -q \"((a<b))\" f; do sleep 5; done"
+ },
+ {
+  "id": "loop-arith-in-comment",
+  "expect": "refuse",
+  "rules": [
+   1
+  ],
+  "source": "built: T5 fix round 1",
+  "reason": "a comment is not a comparison",
+  "command": "while [ -f x ] # (( n<3 ))\ndo sleep 5; done"
+ },
+ {
+  "id": "loop-counter-incremented-in-condition",
+  "expect": "allow",
+  "source": "built: T5 fix round 2",
+  "reason": "a counter the condition itself increments is bounded",
+  "command": "while (( n++ < 60 )); do sleep 5; done"
+ }
+]

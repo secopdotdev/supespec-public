@@ -1,0 +1,18 @@
+ FAIL  ./sum.test.ts
+  ● Test suite failed to run
+
+    Jest encountered an unexpected token
+
+    Jest failed to parse a file. This happens e.g. when your code or its dependencies use non-standard JavaScript syntax.
+
+    Details:
+
+    /work/toy/sum.test.ts:1
+    ({"Object.<anonymous>":function(module,exports,require,__dirname,__filename,jest){import { sum } from './sum';
+                                                                                      ^^^^^^
+
+Test Suites: 1 failed, 1 total
+Tests:       0 total
+Snapshots:   0 total
+Time:        0.6 s
+Ran all test suites.

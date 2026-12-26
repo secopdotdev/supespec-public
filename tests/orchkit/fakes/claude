@@ -1,0 +1,22 @@
+#!/bin/sh
+# Stub claude: records its argv (one per line) to FAKE_CLAUDE_ARGV and its stdin to FAKE_CLAUDE_STDIN,
+# then sleeps FAKE_CLAUDE_SLEEP seconds when set, else prints the file FAKE_CLAUDE_OUT when set.
+# Writes the value of CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS (or the word unset) to FAKE_CLAUDE_CEILING when set.
+# Exits FAKE_CLAUDE_RC (default 0).
+if [ -n "$FAKE_CLAUDE_ARGV" ]; then
+  for a in "$@"; do printf '%s\n' "$a"; done > "$FAKE_CLAUDE_ARGV"
+fi
+if [ -n "$FAKE_CLAUDE_CEILING" ]; then
+  printf '%s' "${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS-unset}" > "$FAKE_CLAUDE_CEILING"
+fi
+if [ -n "$FAKE_CLAUDE_STDIN" ]; then
+  cat > "$FAKE_CLAUDE_STDIN"
+else
+  cat > /dev/null
+fi
+if [ -n "$FAKE_CLAUDE_SLEEP" ]; then
+  sleep "$FAKE_CLAUDE_SLEEP"
+elif [ -n "$FAKE_CLAUDE_OUT" ]; then
+  cat "$FAKE_CLAUDE_OUT"
+fi
+exit "${FAKE_CLAUDE_RC:-0}"

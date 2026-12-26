@@ -1,0 +1,25 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.1.1, pluggy-1.6.0 -- /usr/bin/python3
+rootdir: /w
+configfile: pytest.ini
+plugins: anyio-4.14.1, mock-3.15.1, respx-0.23.1, xdist-3.8.0, asyncio-1.4.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 1 item
+
+test_e.py::test_genuine_ellipsis_message_in_the_assert_for_a_known_key_after_retry FAILED [100%]
+
+=================================== FAILURES ===================================
+___ test_genuine_ellipsis_message_in_the_assert_for_a_known_key_after_retry ____
+
+    def test_genuine_ellipsis_message_in_the_assert_for_a_known_key_after_retry():
+>       assert f() is None, 'still loading...'
+E       AssertionError: still loading...
+E       assert 2 is None
+E        +  where 2 = f()
+
+test_e.py:3: AssertionError
+=========================== short test summary info ============================
+FAILED test_e.py::test_genuine_ellipsis_message_in_the_assert_for_a_known_key_after_retry - AssertionError: still loading...
+assert 2 is None
+ +  where 2 = f()
+============================== 1 failed in 0.04s ===============================

@@ -1,0 +1,3 @@
+Stub executables for the toolkit's tests live here: a stub `claude`, a stub
+`powershell` and a stub `ps`. Each test that needs one puts this directory first on
+the PATH it hands to the code under test, so no test touches a real binary.

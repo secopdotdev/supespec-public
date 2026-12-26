@@ -1,0 +1,5 @@
+1..2
+ok 1 adds
+not ok 2 subtracts
+# (in test file test/sum.bats, line 9)
+#   `[ "$output" = "1" ]' failed

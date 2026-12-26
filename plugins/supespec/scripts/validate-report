@@ -1,0 +1,1706 @@
+#!/usr/bin/env python3
+"""validate-report: check one agent report or task handoff against its template grammar.
+
+Usage: python3 -I validate-report [--kind KIND] [--repo DIR] [--handoff FILE] [--reply FILE | --send [--note LINE]] FILE
+
+  FILE        the report (or Task Handoff) to check
+  --kind K    require the file to be of kind K: implement, review, research,
+              diagnose, plan, orchestrate, or handoff
+  --repo DIR  also re-run `git status --short` and `git log --oneline -3` in DIR (a trailing ` at base <sha>` is dropped)
+              and compare them with the report's closing evidence block
+              (check repo-state-rerun); the report's own path must exist under DIR
+  --handoff F the brief (Task Handoff or SDD-template prompt) the report answers; it
+              switches on the rules that need the brief: red-run when `TDD: yes`,
+              scope-extension and locked-tests (both compare the changed files with
+              the brief; they read the diff under --repo and are skipped without it,
+              and use `## Files touched` when `Commit: none`), and attack-coverage (review reports)
+  --reply F   the agent's chat reply (`-` reads stdin); it switches on reply-cap and
+              rulings-line
+  --send      compose that reply from the report instead (status line, report path, any
+              --note lines, the report's rulings), check it the same way and print it on
+              stdout only when the report is valid: one command, no reply draft file
+  --note L    with --send, one more reply line (repeatable)
+
+Contract rules (design B3; a field a report does not carry is checked only where the
+brief or the reply says it is required): red-run, revert-check (a `Fix findings` handoff),
+pre-existing-evidence, scope-extension, locked-tests, gate-field, attack-coverage, reply-cap, rulings-line.
+
+Scope (peer review M4): this checks every dispatch to a supespec:* agent, whether the brief
+is a Task Handoff or an SDD-template prompt (the agent body maps the SDD "Report path" onto
+the same template). A plain SDD prompt sent to a non-supespec agent is not checked; this is
+stated, not claimed.
+
+Exit: 0 = valid; 1 = a gate failed (each failure is printed to stderr as
+`FAIL <check>: <detail>`); 2 = usage or environment error. An empty file is
+invalid (exit 1), not a usage error. Any crash exits 2, never 0 and never 1.
+
+The grammar is `reference/handoff-contract.md` plus the templates in
+`templates/`. This is a gate, so it fails closed: whatever it cannot positively
+recognise is a failure. Checks (all gates): status-line-first, kind-line,
+required-headings, evidence-blocks-have-output, report-path-last-line,
+review-verdict-counts, blocking-rows-carry-command, attack-table-nonempty,
+git-state-equal, repo-state-rerun, diagnose-cause-field, research-claims-table,
+plan-size-line, handoff-fields, handoff-state, outside-root (under --repo: a Report, Worktree
+path, Work from or absolute Files touched path outside --repo, unless `[paths] allow_outside`
+in the orchkit config lists it), and the contract rules above.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import fnmatch
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_common():
+    # `python3 -I` leaves this directory off sys.path, so load the helper by path.
+    spec = importlib.util.spec_from_file_location("supespec_common", HERE / "supespec_common.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load supespec_common.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+common = _load_common()
+
+
+def _load_profiles():
+    # The runner profiles (a Red run's pytest, cargo, go, jest, vitest and bats readers) live in runner_profiles.py,
+    # which `orchkit suite` reads too; `python3 -I` leaves this directory off sys.path, so load it by path.
+    spec = importlib.util.spec_from_file_location("runner_profiles", HERE / "runner_profiles.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load runner_profiles.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+runner_profiles = _load_profiles()
+RED_RUN_NEEDS = runner_profiles.RED_RUN_NEEDS
+has_full_flags = runner_profiles.has_full_flags
+classify_red_run = runner_profiles.classify_red_run
+read_run = runner_profiles.read_run
+run_is_green = runner_profiles.run_is_green
+
+STATUS_CODES = ("DONE", "DONE_WITH_CONCERNS", "BLOCKED", "NEEDS_CONTEXT")
+REPORT_KINDS = ("implement", "review", "research", "diagnose", "plan", "orchestrate")
+ALL_KINDS = REPORT_KINDS + ("handoff",)
+VERDICTS = ("approve", "approve with fixes", "reject")
+CLAIM_KINDS = ("ctx7", "local", "llms.txt", "docs", "github", "web-search")
+BASENAME_GUARD = re.compile(r"^(report|summary|findings|analysis)", re.IGNORECASE)
+GIT_PAIR = ["git status --short", "git log --oneline -3"]
+NO_OUTPUT = "(no output)"
+
+# check names
+STATUS_FIRST = "status-line-first"
+KIND_LINE = "kind-line"
+HEADINGS = "required-headings"
+EVIDENCE = "evidence-blocks-have-output"
+REPORT_LAST = "report-path-last-line"
+VERDICT_COUNTS = "review-verdict-counts"
+BLOCKING_CMD = "blocking-rows-carry-command"
+ATTACKS = "attack-table-nonempty"
+GIT_EQUAL = "git-state-equal"
+GIT_RERUN = "repo-state-rerun"
+OUTSIDE_ROOT = "outside-root"
+DIAGNOSE = "diagnose-cause-field"
+CLAIMS = "research-claims-table"
+PLAN_SIZE = "plan-size-line"
+HANDOFF = "handoff-fields"
+HANDOFF_STATE = "handoff-state"
+STANDING_SENTENCE = "Checkpoint commits on the task branch are allowed and expected."
+TRAILER_ID = r"[A-Za-z0-9_.-]+"  # a task id in `Task: <id>`, on the brief side and on the commit side
+TRAILER_LINE = rf"Task: ({TRAILER_ID})"
+HANDOFF_OPTIONAL = ("Constraints", "Tests", "Mode", "Cause", "Base", "Commit trailer", "Checkpoint")
+RED_RUN = "red-run"
+REVERT_CHECK = "revert-check"
+PRE_EXISTING = "pre-existing-evidence"
+SCOPE_EXT = "scope-extension"
+LOCKED = "locked-tests"
+GATE = "gate-field"
+ATTACK_COVER = "attack-coverage"
+REPLY_CAP = "reply-cap"
+RULINGS = "rulings-line"
+REPLY_MAX_LINES = 12
+REPLY_MAX_CHARS = 1200
+
+# Header fields each kind must carry (after Status and Kind).
+HEADER_FIELDS = {
+    "implement": ["Handoff", "Source", "Commit"],
+    "review": ["Verdict", "Counts", "Reviewed"],
+    "research": ["Date"],
+    "diagnose": ["Symptom", "Cause", "Root cause", "Reproduce", "Fix"],
+    "plan": ["Plan", "Size"],
+    "orchestrate": ["Objective"],
+}
+# `## ` headings each kind must carry.
+HEADINGS_REQUIRED = {
+    "implement": ["Summary", "Files touched", "Evidence"],
+    "review": ["Findings", "Attacks", "Evidence"],
+    "research": ["Claims", "Evidence"],
+    "diagnose": ["Evidence"],
+    "plan": ["Tasks", "Evidence"],
+    "orchestrate": ["Children", "Rulings I made", "Evidence"],
+}
+GIT_BOOKENDS = ("implement", "review", "diagnose", "orchestrate")
+
+_ANGLE = re.compile(r"<[^<>]+>")
+
+
+# --- text helpers -----------------------------------------------------------
+
+
+def is_placeholder_text(text: str) -> bool:
+    """A whole value that is a template placeholder: `<...>`, optionally in backticks or a bullet."""
+    t = text.strip()
+    t = re.sub(r"^[-*]\s+", "", t).strip("`").strip()
+    return len(t) >= 2 and t.startswith("<") and t.endswith(">")
+
+
+_FENCED_PLACEHOLDER = re.compile(r"^<(verbatim output|each |the brief|the Reproduce|a long output)")
+
+# Phrases only an unfilled template holds. A leftover is flagged by one of these or by a value that is
+# wholly `<...>`; a lone `<x>` token inside real content (`Option<String>`, `report-<kind>.md`) is fine.
+TEMPLATE_PHRASES = re.compile(
+    r"<(spec section or brief path>|sha or base\.\.head>|sha, or base\.\.head|repo-relative path|verbatim output"
+    r"|each brief step|the brief's|one fact>|what is wrong|what you tried|none, or |T<n>|at most 5 lines"
+    r"|decision>|cost if wrong>|child report path>|resolve-route line>|validate-report exit code>"
+    r"|task and seat>|what fails|the change that removes)|<n> tasks"
+)
+
+
+def is_placeholder_fenced(text: str) -> bool:
+    """A leftover template output or command placeholder inside an evidence block.
+
+    Only the templates' own placeholder openings count: verbatim output such as `<Module test_a.py>`
+    or `<div class="a">` is real content and passes.
+    """
+    return bool(_FENCED_PLACEHOLDER.match(text.strip()))
+
+
+def is_unfilled_value(value: str) -> bool:
+    """A header value or prose line that is still template text."""
+    return is_placeholder_text(value) or bool(TEMPLATE_PHRASES.search(value))
+
+
+def task_heading_id(line: str):
+    """The task ID of a plan heading as superpowers task-brief reads it, or None.
+
+    `Task` then letters and digits, optionally dot-separated, holding at least one digit (3, 6b, A1, 2.1),
+    under a heading of any depth.
+    A progress plan's heading is the task ID itself (`### R5.1`).
+    """
+    m = re.match(r"^#+[ \t]+(?:Task[ \t]+|(?=(?:R\d+[a-z]?|S)\.\d))([A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)", line)
+    if m and re.search(r"\d", m.group(1)):
+        return m.group(1)
+    return None
+
+
+def split_row(line: str):
+    """Split a table row into cells (unescaping `\\|`), or None when it is not a `| ... |` row."""
+    s = line.strip()
+    if not (s.startswith("|") and s.endswith("|")) or len(s) < 2:
+        return None
+    inner = s[1:-1]
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", inner)]
+
+
+def is_separator(cells) -> bool:
+    return bool(cells) and all(re.fullmatch(r":?-{3,}:?", c) for c in cells)
+
+
+def parse_command(cell: str):
+    """The command in a `$ <command>` cell (backticks optional), or None."""
+    s = cell.strip()
+    if s.startswith("`"):
+        s = s[1:]
+        end = s.rfind("`")
+        if end != -1:
+            s = s[:end]
+    if not s.startswith("$ "):
+        return None
+    cmd = s[2:].strip()
+    if not cmd or is_placeholder_text(cmd):
+        return None
+    return cmd
+
+
+def valid_relpath(p: str, allow_dir: bool = False) -> bool:
+    if allow_dir and p.endswith("/"):
+        p = p[:-1]
+    if not p or p.startswith("/") or re.search(r"[\s<>\\`]", p):
+        return False
+    return not any(part in ("", ".", "..") for part in p.split("/"))
+
+
+# --- the parsed document ----------------------------------------------------
+
+
+class Block:
+    def __init__(self, open_idx, close_idx, lines, closed):
+        self.open = open_idx
+        self.close = close_idx
+        self.lines = lines
+        self.closed = closed
+
+
+class Doc:
+    def __init__(self, text: str):
+        self.lines = text.replace("\r\n", "\n").split("\n")
+        n = len(self.lines)
+        self.infence = [False] * n
+        self.blocks: list[Block] = []
+        opener = None
+        cur: list[str] = []
+        for i, ln in enumerate(self.lines):
+            if opener is None:
+                m = re.match(r"^(`{3,})[^`]*$", ln)
+                if m:
+                    opener = (i, len(m.group(1)))
+                    cur = []
+                    self.infence[i] = True
+            else:
+                self.infence[i] = True
+                m = re.match(r"^(`{3,})\s*$", ln)
+                if m and len(m.group(1)) >= opener[1]:
+                    self.blocks.append(Block(opener[0], i, cur, True))
+                    opener = None
+                else:
+                    cur.append(ln)
+        if opener is not None:
+            self.blocks.append(Block(opener[0], None, cur, False))
+        nonblank = [i for i, ln in enumerate(self.lines) if ln.strip()]
+        self.last = nonblank[-1] if nonblank else -1
+        self.report_line_in_place = (
+            self.last >= 0 and not self.infence[self.last] and self.lines[self.last].startswith("Report:")
+        )
+        limit = self.last if self.report_line_in_place else n
+        # `## ` sections, outside fences only
+        self.heads: list[tuple[int, str]] = []
+        for i in range(min(limit, n)):
+            if not self.infence[i]:
+                m = re.match(r"^## (.+?)\s*$", self.lines[i])
+                if m:
+                    self.heads.append((i, m.group(1)))
+        self.sections: dict[str, tuple[int, int]] = {}
+        self.duplicate_headings: list[str] = []
+        for k, (i, name) in enumerate(self.heads):
+            end = self.heads[k + 1][0] if k + 1 < len(self.heads) else limit
+            if name in self.sections:
+                self.duplicate_headings.append(name)
+            else:
+                self.sections[name] = (i + 1, end)
+        self.first_heading = self.heads[0][0] if self.heads else limit
+
+    def prose(self, name: str) -> list[str]:
+        """Non-fenced, non-blank lines of a section."""
+        if name not in self.sections:
+            return []
+        a, b = self.sections[name]
+        return [self.lines[i].rstrip() for i in range(a, b) if not self.infence[i] and self.lines[i].strip()]
+
+    def section_blocks(self, name: str) -> list[Block]:
+        if name not in self.sections:
+            return []
+        a, b = self.sections[name]
+        return [bl for bl in self.blocks if a <= bl.open < b]
+
+
+def parse_header(doc: Doc, fails):
+    """Header lines (up to the first blank line or heading) as {name: value}."""
+    fields: dict[str, str] = {}
+    prev = None
+    for i, ln in enumerate(doc.lines):
+        if not ln.strip() or ln.startswith("#"):
+            break
+        m = re.match(r"^([A-Za-z][A-Za-z -]*):(?: (.*))?$", ln)
+        if not m:
+            if prev is not None and ln[:1] in (" ", "\t"):
+                fields[prev] += " " + ln.strip()
+                continue
+            fails.append((HEADINGS, f"line {i + 1} is not a `Name: value` header line: {ln[:60]!r}"))
+            continue
+        name, value = m.group(1), (m.group(2) or "").strip()
+        if name in fields:
+            fails.append((HEADINGS, f"header field {name!r} appears twice"))
+            continue
+        fields[name] = value
+        prev = name
+    return fields
+
+
+# --- tables ------------------------------------------------------------------
+
+
+def parse_table(doc: Doc, name: str, columns: list[str], fails, check: str):
+    """Parse a section's table against exact `columns`.
+
+    Returns (rows, extra_lines, header_ok). `rows` are lists of cells; `extra_lines`
+    are the non-table non-blank prose lines of the section.
+    """
+    lines = doc.prose(name)
+    table = [ln for ln in lines if ln.lstrip().startswith("|")]
+    extra = [ln.strip() for ln in lines if not ln.lstrip().startswith("|")]
+    if not table:
+        return [], extra, False
+    head = split_row(table[0])
+    if head is None or [c.lower() for c in head] != [c.lower() for c in columns]:
+        fails.append((check, f"{name}: table header row must be `| {' | '.join(columns)} |`"))
+        return [], extra, False
+    if len(table) < 2 or not is_separator(split_row(table[1]) or []):
+        fails.append((check, f"{name}: table header row must be followed by a `|---|` separator row"))
+        return [], extra, False
+    rows = []
+    for ln in table[2:]:
+        cells = split_row(ln)
+        if cells is None:
+            fails.append((check, f"{name}: malformed table row {ln[:60]!r}"))
+            continue
+        if len(cells) != len(columns):
+            fails.append((check, f"{name}: row has {len(cells)} cells, expected {len(columns)}: {ln[:60]!r}"))
+            continue
+        rows.append(cells)
+    return rows, extra, True
+
+
+# --- the checks --------------------------------------------------------------
+
+
+class Ctx:
+    def __init__(self, doc: Doc, path: str, repo, expect_kind):
+        self.doc = doc
+        self.path = path  # as given on the command line
+        self.repo = repo
+        self.expect_kind = expect_kind
+        self.fails: list[tuple[str, str]] = []
+        self.fields: dict[str, str] = {}
+        self.status = None
+        self.kind = None
+        self.report_rel = None
+        self.evidence = None  # parsed evidence blocks: list of [(cmd, outputs)]
+        self.attack_rows: list[str] = []  # the Attack cell of each review Attacks row
+
+    def fail(self, check, msg):
+        self.fails.append((check, msg))
+
+
+def check_first_lines(c: Ctx):
+    lines = c.doc.lines
+    l1 = lines[0] if lines else ""
+    m = re.fullmatch(r"Status: (\S+)\s*", l1)
+    if not m or m.group(1) not in STATUS_CODES:
+        c.fail(STATUS_FIRST, f"line 1 must be `Status:` and exactly one of {', '.join(STATUS_CODES)}; got {l1[:70]!r}")
+    else:
+        c.status = m.group(1)
+    l2 = lines[1] if len(lines) > 1 else ""
+    m = re.fullmatch(r"Kind: (\S+)\s*", l2)
+    if not m or m.group(1) not in REPORT_KINDS:
+        c.fail(KIND_LINE, f"line 2 must be `Kind:` and exactly one of {', '.join(REPORT_KINDS)}; got {l2[:70]!r}")
+    else:
+        c.kind = m.group(1)
+    if c.expect_kind is not None:
+        if c.kind is None:
+            c.fail(KIND_LINE, f"expected kind {c.expect_kind!r}, but the file names none")
+        elif c.kind != c.expect_kind:
+            c.fail(KIND_LINE, f"expected kind {c.expect_kind!r}, the file says {c.kind!r}")
+
+
+def check_state(c: Ctx):
+    """The optional `State:` header line: only `State: handoff`, and only on DONE_WITH_CONCERNS."""
+    in_header = True
+    for i, ln in enumerate(c.doc.lines):
+        if in_header and (not ln.strip() or ln.startswith("#")):
+            in_header = False
+        near_miss = re.match(r"\s*state\s*:", ln, re.IGNORECASE) and not ln.startswith("State:")
+        if in_header and near_miss:
+            c.fail(HANDOFF_STATE, f"line {i + 1}: a `State:` key must be spelled exactly `State: handoff`; got {ln[:40]!r}")
+            continue
+        if not in_header:
+            if not c.doc.infence[i] and re.match(r"\s*state\s*:\s*handoff\s*$", ln, re.IGNORECASE):
+                c.fail(HANDOFF_STATE, f"line {i + 1}: `State: handoff` belongs in the header, not the body")
+            continue
+        if not ln.startswith("State:"):
+            continue
+        value = ln[len("State:"):].strip()
+        if value != "handoff":
+            c.fail(HANDOFF_STATE, f"line {i + 1}: `State:` must be `State: handoff`; got {value[:40]!r}")
+        elif c.status != "DONE_WITH_CONCERNS":
+            c.fail(HANDOFF_STATE, f"line {i + 1}: `State: handoff` needs `Status: DONE_WITH_CONCERNS`; got Status {c.status}")
+
+
+def check_report_path(c: Ctx):
+    doc = c.doc
+    if not doc.report_line_in_place:
+        c.fail(REPORT_LAST, "the last line must be `Report: <repo-relative path>`")
+        return
+    last = doc.lines[doc.last].rstrip()
+    m = re.fullmatch(r"Report: (\S+)", last)
+    if not m:
+        c.fail(REPORT_LAST, f"the last line must be `Report: <repo-relative path>`; got {last[:70]!r}")
+        return
+    others = [i for i in range(doc.last) if not doc.infence[i] and doc.lines[i].startswith("Report:")]
+    if others:
+        c.fail(REPORT_LAST, f"`Report:` appears again on line {others[0] + 1}")
+    rel = m.group(1)
+    outside = outside_root_verdict(c, rel)
+    if outside == "denied":
+        c.fail(OUTSIDE_ROOT, f"the Report path {rel!r} resolves outside {c.repo} and no `[paths] allow_outside` glob covers it")
+    if outside != "allowed" and not valid_relpath(rel):
+        c.fail(REPORT_LAST, f"the Report path must be repo-relative with no '..', spaces or placeholder; got {rel!r}")
+        return
+    if BASENAME_GUARD.match(rel.rsplit("/", 1)[-1]):
+        c.fail(REPORT_LAST, f"the Report basename must not start with report, summary, findings or analysis: {rel!r}")
+    if c.repo is not None:
+        target = Path(c.repo) / rel
+        try:
+            same = os.path.samefile(target, c.path)
+        except OSError:
+            same = False
+        if not same:
+            c.fail(REPORT_LAST, f"the Report path {rel!r} is not this file under {c.repo}")
+            return
+    else:
+        here = os.path.abspath(c.path).replace(os.sep, "/")
+        if not here.endswith("/" + rel):
+            c.fail(REPORT_LAST, f"the Report path {rel!r} is not this file's own path")
+            return
+    c.report_rel = rel
+
+
+def check_headings_and_placeholders(c: Ctx):
+    doc = c.doc
+    kind = c.kind
+    if kind is None:
+        return
+    for name in HEADER_FIELDS[kind]:
+        if name not in c.fields:
+            c.fail(HEADINGS, f"missing header field `{name}:`")
+        elif not c.fields[name].strip():
+            c.fail(HEADINGS, f"header field `{name}:` is empty (write None. or n/a if it has no content)")
+    for name, value in c.fields.items():
+        if is_unfilled_value(value):
+            c.fail(HEADINGS, f"header field `{name}:` still holds a template placeholder: {value[:60]!r}")
+    for h in HEADINGS_REQUIRED[kind]:
+        if h not in doc.sections:
+            c.fail(HEADINGS, f"missing heading `## {h}`")
+    for h in doc.duplicate_headings:
+        c.fail(HEADINGS, f"heading `## {h}` appears twice")
+    # leftover template text: whole-line placeholders and whole-cell placeholders outside fences
+    for i, ln in enumerate(doc.lines):
+        s = ln.strip()
+        if not s or doc.infence[i] or (i == doc.last and doc.report_line_in_place):
+            continue
+        if s.startswith("|"):
+            cells = split_row(s)
+            if cells and any(is_placeholder_text(x) for x in cells):
+                c.fail(HEADINGS, f"line {i + 1}: a table cell is still a template placeholder: {s[:60]!r}")
+        elif is_unfilled_value(s):
+            c.fail(HEADINGS, f"line {i + 1}: template placeholder text left in: {s[:60]!r}")
+
+
+def parse_evidence(c: Ctx):
+    doc = c.doc
+    for bl in doc.blocks:
+        if not bl.closed:
+            c.fail(EVIDENCE, f"the code fence opened on line {bl.open + 1} is never closed")
+    if "Evidence" not in doc.sections:
+        return
+    blocks = doc.section_blocks("Evidence")
+    if not blocks:
+        c.fail(EVIDENCE, "`## Evidence` holds no fenced block")
+    parsed = []
+    for bl in blocks:
+        cmds: list[tuple[str, list[str]]] = []
+        cur = None
+        nonblank = [ln for ln in bl.lines if ln.strip()]
+        where = f"the block on line {bl.open + 1}"
+        if not nonblank:
+            c.fail(EVIDENCE, f"{where} is empty")
+            parsed.append(cmds)
+            continue
+        if not nonblank[0].startswith("$ "):
+            c.fail(EVIDENCE, f"{where} must start with a `$ <command>` line")
+        for ln in bl.lines:
+            if ln.startswith("$ "):
+                cmd = ln[2:].strip()
+                if not cmd or is_placeholder_text(cmd):
+                    c.fail(EVIDENCE, f"{where} has an empty or placeholder command: {ln[:60]!r}")
+                cur = (cmd, [])
+                cmds.append(cur)
+            elif cur is not None and ln.strip():
+                cur[1].append(ln.rstrip())
+        for cmd, outs in cmds:
+            if not outs:
+                c.fail(EVIDENCE, f"{where}: `$ {cmd[:50]}` has no output (write `{NO_OUTPUT}`)")
+                continue
+            if any(o.strip() == NO_OUTPUT for o in outs) and len(outs) != 1:
+                c.fail(EVIDENCE, f"{where}: `$ {cmd[:50]}` says `{NO_OUTPUT}` and also prints output")
+            for o in outs:
+                if is_placeholder_fenced(o):
+                    c.fail(EVIDENCE, f"{where}: template placeholder left as output: {o[:60]!r}")
+        parsed.append(cmds)
+    c.evidence = parsed
+
+
+def all_commands(c: Ctx):
+    return [cmd for blk in (c.evidence or []) for cmd, _ in blk]
+
+
+def command_was_run(cmd: str, ran: list[str]) -> bool:
+    """`cmd` is one of the evidence commands, allowing a `cd x &&` prefix or an argument suffix."""
+    return any(e == cmd or e.startswith(cmd + " ") or e.endswith(" " + cmd) for e in ran)
+
+
+def normalize(lines, report_rel):
+    """Compare-ready lines of a `git status --short` output, ignoring the report file's own line."""
+    out = []
+    for ln in lines:
+        s = ln.rstrip()
+        if not s.strip() or s.strip() == NO_OUTPUT:
+            continue
+        if s.startswith("?? ") and s[3:].strip().strip('"').startswith(".scratch/"):
+            continue
+        if s.startswith("?? ") and report_rel:
+            p = s[3:].strip().strip('"')
+            if p == report_rel or (p.endswith("/") and report_rel.startswith(p)):
+                continue
+        out.append(s)
+    return out
+
+
+def status_paths(line: str):
+    """The paths of a `git status --short` line; a rename (`R  old -> new`) has both."""
+    return [p.strip().strip('"') for p in line[3:].split(" -> ")]
+
+
+def drop_own_report(lines, report_rel):
+    """`lines` without any status line (any code, either side of a rename) for exactly the report path."""
+    if not report_rel:
+        return list(lines)
+    return [ln for ln in lines if report_rel not in status_paths(ln)]
+
+
+def commit_applies(c: Ctx) -> bool:
+    """Whether git-state-equal (first equals last) applies to this report. The
+    --repo re-run against the last block applies to every kind in GIT_BOOKENDS."""
+    if c.kind in ("review", "diagnose"):
+        return True
+    if c.kind == "implement":
+        return c.fields.get("Commit", "").strip() != "none"
+    return False
+
+
+WORKTREE_AT_BASE = re.compile(r"(.*?)\s+at base\s+`?([0-9a-f]{7,40})`?")
+
+
+def named_worktrees(c: Ctx):
+    """Paths the report names as its worktree (`Worktree path:` or `Work from:`); `<path> at base <sha>` names the path."""
+    found = set()
+    for ln in c.doc.lines:
+        m = re.match(r"^\s*(?:[-*]\s+)?(?:\*\*)?(?:Worktree path|Work from)(?:\*\*)?:\s*(?:\*\*)?(.+?)\s*$", ln)
+        if m:
+            v = m.group(1)
+            at = WORKTREE_AT_BASE.fullmatch(v.strip("*"))
+            found.add((at.group(1) if at else v).strip("`'\" *").rstrip("/") or "/")
+    return found
+
+
+def worktree_paths(c: Ctx):
+    """`named_worktrees`, or `.` when the report names none."""
+    return named_worktrees(c) or {"."}
+
+
+_ALLOW_OUTSIDE = None
+
+
+def allow_outside(start) -> list[str]:
+    """The `[paths] allow_outside` globs, read through orchkit.config (empty with no config); loaded once, only when a path is outside."""
+    global _ALLOW_OUTSIDE
+    if _ALLOW_OUTSIDE is None:
+        root = str(HERE.parent)  # the plugin root, which holds the orchkit package
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import contextlib
+        import io
+        from orchkit import config as orchkit_config
+
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):  # the loader notes a missing config on stderr
+                cfg = orchkit_config.load(start=start)
+        except orchkit_config.ConfigError as exc:
+            raise common.SupespecError(f"orchkit config: {exc}") from exc
+        _ALLOW_OUTSIDE = list(cfg["paths"]["allow_outside"])
+    return _ALLOW_OUTSIDE
+
+
+def outside_root_verdict(c: Ctx, value: str):
+    """None when `value` resolves inside --repo (or there is no --repo); `allowed` when it is outside but a
+    `[paths] allow_outside` glob covers it; else `denied`."""
+    value = value.strip()
+    if c.repo is None or not value or re.search(r"[<>$]", value):
+        return None
+    root = os.path.realpath(c.repo)
+    full = os.path.realpath(os.path.join(root, os.path.expanduser(value)))
+    if full == root or full.startswith(root.rstrip("/") + "/"):
+        return None
+    if any(fnmatch.fnmatchcase(full, os.path.expanduser(g)) for g in allow_outside(c.repo)):  # the realpath only, never the raw text
+        return "allowed"
+    return "denied"
+
+
+def check_outside_root(c: Ctx):
+    """A Worktree path / Work from value, or an absolute `## Files touched` path, outside --repo."""
+    named = [("Worktree path/Work from", v) for v in sorted(named_worktrees(c))]
+    for ln in c.doc.prose("Files touched"):
+        m = re.match(r"- `([^`\s]+)`", ln)
+        if m and os.path.isabs(os.path.expanduser(m.group(1))):
+            named.append(("Files touched", m.group(1)))
+    for label, value in named:
+        if outside_root_verdict(c, value) == "denied":
+            c.fail(OUTSIDE_ROOT, f"{label} {value!r} resolves outside {c.repo} and no `[paths] allow_outside` glob covers it")
+
+
+def plain_git(cmd: str, trees) -> str:
+    """`git -C <worktree> <cmd>` counts as `git <cmd>`; a `-C` to any other path is left unchanged."""
+    m = re.fullmatch(r"git -C (\S+) (status --short|log --oneline -3)", cmd.strip())
+    if m:
+        p = m.group(1).strip("'\"").rstrip("/") or "/"
+        if p in trees:
+            return "git " + m.group(2)
+    return cmd
+
+
+def check_git_state(c: Ctx, brief=None):
+    kind = c.kind
+    if kind not in GIT_BOOKENDS or c.evidence is None:
+        return
+    ev = c.evidence
+    if len(ev) < 2:
+        c.fail(GIT_EQUAL, "Evidence must open and close with a block running `git status --short` and `git log --oneline -3`")
+        return
+    ok = True
+    trees = worktree_paths(c)
+    for label, blk in (("first", ev[0]), ("last", ev[-1])):
+        if [plain_git(cmd, trees) for cmd, _ in blk] != GIT_PAIR:
+            c.fail(GIT_EQUAL, f"the {label} Evidence block must run exactly `$ git status --short` then `$ git log --oneline -3`")
+            ok = False
+    if not ok:
+        return
+    # the report's own line is dropped for every status code, and only here and in the review/diagnose re-run
+    first = drop_own_report(normalize(ev[0][0][1], c.report_rel), c.report_rel)
+    last = drop_own_report(normalize(ev[-1][0][1], c.report_rel), c.report_rel)
+    trailer = getattr(brief, "trailer", None)
+    allowed = list(brief.files) + ([c.report_rel] if c.report_rel else []) if trailer else []
+    if trailer:  # a parallel wave: a sibling seat's paths come and go in the shared checkout
+        first = [ln for ln in first if status_path_in(ln, allowed)]
+        last = [ln for ln in last if status_path_in(ln, allowed)]
+    if commit_applies(c) and first != last:
+        c.fail(GIT_EQUAL, f"first and last `git status --short` differ: first={first!r} last={last!r}")
+    if c.repo is not None:
+        rerun_status, rerun_log = run_git(c.repo)
+        rep_log = [o.rstrip() for o in ev[-1][1][1] if o.strip() and o.strip() != NO_OUTPUT]
+        now_status = normalize(rerun_status, c.report_rel)
+        if c.kind in ("review", "diagnose"):  # implement stays strict: a tracked report edited afterwards is a change
+            now_status = drop_own_report(now_status, c.report_rel)
+        if trailer:
+            now_status = [ln for ln in now_status if status_path_in(ln, allowed)]
+        if now_status != last:
+            c.fail(GIT_RERUN, f"re-run `git status --short` in {c.repo} differs from the last block: now={now_status!r} report={last!r}")
+        if trailer:
+            sha = rep_log[0].split()[0] if rep_log else ""
+            if not (sha and git_ok(c.repo, "merge-base", "--is-ancestor", sha, "HEAD") and git_lines(c.repo, "log", "--oneline", "-3", sha) == rep_log):
+                c.fail(GIT_RERUN, f"re-run `git log --oneline -3` in {c.repo}: the report's first logged commit is not an ancestor of HEAD, or its `git log --oneline -3` differs from the last block: report={rep_log!r}")
+        elif rerun_log != rep_log:
+            c.fail(GIT_RERUN, f"re-run `git log --oneline -3` in {c.repo} differs from the last block: now={rerun_log!r} report={rep_log!r}")
+
+
+def status_path_in(line: str, allowed) -> bool:
+    """A `git status --short` line touches a path the brief's Files (or the report) cover; a rename counts on either side."""
+    paths = [p.strip().strip('"') for p in line[3:].split(" -> ")]
+    return any(covers(a, p) or (p.endswith("/") and a.strip().strip("`").startswith(p)) for a in allowed for p in paths)
+
+
+def git_ok(repo, *args) -> bool:
+    try:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def git_lines(repo, *args):
+    try:
+        p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return [ln.rstrip() for ln in p.stdout.split("\n") if ln.strip()] if p.returncode == 0 else None
+
+
+def run_git(repo):
+    def one(*args):
+        try:
+            p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise common.SupespecError(f"cannot run git in {repo}: {exc}") from exc
+        if p.returncode != 0:
+            raise common.SupespecError(f"git {' '.join(args)} failed in {repo}: {p.stderr.strip()}")
+        return [ln.rstrip() for ln in p.stdout.split("\n") if ln.strip()]
+
+    return one("status", "--short"), one("log", "--oneline", "-3")
+
+
+# per kind ------------------------------------------------------------------
+
+
+def check_implement(c: Ctx):
+    doc = c.doc
+    commit = c.fields.get("Commit", "").strip()
+    sha = r"[0-9a-f]{7,40}"
+    if not re.fullmatch(rf"none|{sha}|{sha}\.\.\.?{sha}", commit):
+        c.fail(HEADINGS, f"`Commit:` must be a sha, `base..head` or `none`; got {commit[:50]!r}")
+    summary = doc.prose("Summary")
+    if not 1 <= len(summary) <= 5:
+        c.fail(HEADINGS, f"`## Summary` must hold 1 to 5 lines; has {len(summary)}")
+    files = doc.prose("Files touched")
+    if not files:
+        c.fail(HEADINGS, "`## Files touched` is empty (write None. if nothing was touched)")
+    elif files != ["None."]:
+        for ln in files:
+            m = re.fullmatch(r"- `([^`<>\s]+)`(?:\s.*)?", ln)
+            if not m or not valid_relpath(m.group(1), allow_dir=True):
+                c.fail(HEADINGS, f"`## Files touched` bullet must be `- `<repo-relative path>``; got {ln[:60]!r}")
+    concerns = doc.prose("Concerns")
+    if c.status == "DONE":
+        if "Concerns" in doc.sections and not concerns:
+            c.fail(HEADINGS, "`## Concerns` is empty (write None.)")
+    else:
+        if not concerns or concerns == ["None."]:
+            c.fail(HEADINGS, f"Status {c.status} needs `## Concerns` naming each concern, not None.")
+    if c.status in ("DONE", "DONE_WITH_CONCERNS") and c.evidence is not None and len(c.evidence) < 3:
+        c.fail(EVIDENCE, "a finished implement report needs a check-command block between the two git blocks")
+
+
+def check_review(c: Ctx):
+    doc = c.doc
+    verdict = c.fields.get("Verdict", "")
+    if verdict not in VERDICTS:
+        c.fail(VERDICT_COUNTS, f"`Verdict:` must be exactly one of {' | '.join(VERDICTS)}; got {verdict[:50]!r}")
+        verdict = None
+    counts = None
+    m = re.fullmatch(r"blocking=(\d+) minor=(\d+) attacks=(\d+)", c.fields.get("Counts", ""))
+    if not m:
+        c.fail(VERDICT_COUNTS, f"`Counts:` must be `blocking=<n> minor=<n> attacks=<n>`; got {c.fields.get('Counts', '')[:60]!r}")
+    else:
+        counts = tuple(int(x) for x in m.groups())
+
+    cols = ["#", "Severity", "Finding", "File:line", "Reproduce", "Fix"]
+    rows, extra, header_ok = parse_table(doc, "Findings", cols, c.fails, VERDICT_COUNTS)
+    if "Findings" in doc.sections and not header_ok and not any(f[0] == VERDICT_COUNTS and f[1].startswith("Findings:") for f in c.fails):
+        c.fail(VERDICT_COUNTS, "Findings: keep the table header row (and write None. under it for zero findings)")
+    none_line = any(x == "None." for x in extra)
+    if header_ok and not rows and not none_line:
+        c.fail(VERDICT_COUNTS, "Findings: a table with no rows needs a `None.` line under it")
+    if rows and none_line:
+        c.fail(VERDICT_COUNTS, "Findings: the table has rows and also a `None.` line")
+    blocking = minor = 0
+    seen = set()
+    for r in rows:
+        num, sev, finding, fileline, repro, fix = r
+        if not re.fullmatch(r"F\d+", num):
+            c.fail(VERDICT_COUNTS, f"Findings: row id must be F<n>; got {num[:20]!r}")
+        elif num in seen:
+            c.fail(VERDICT_COUNTS, f"Findings: row id {num} appears twice")
+        seen.add(num)
+        if sev == "blocking":
+            blocking += 1
+        elif sev == "minor":
+            minor += 1
+        else:
+            c.fail(VERDICT_COUNTS, f"Findings {num}: Severity must be blocking or minor; got {sev[:30]!r}")
+        for label, val in (("Finding", finding), ("Fix", fix)):
+            if not val or is_placeholder_text(val):
+                c.fail(VERDICT_COUNTS, f"Findings {num}: {label} is empty or a placeholder")
+        fl = fileline.replace("`", "")
+        # n/a: a minor row, or a blocking row whose Fix names the path (a missing file has no line)
+        na_ok = fl == "n/a" and (sev == "minor" or re.search(r"[\w.-]+[/.][\w./-]+", fix))
+        if not (re.fullmatch(r"[^\s:<>]+:\d+(-\d+)?", fl) or na_ok):
+            c.fail(VERDICT_COUNTS, f"Findings {num}: File:line must be `<path>:<line>`; got {fileline[:40]!r}")
+        if sev == "blocking":
+            cmd = parse_command(repro)
+            if cmd is None:
+                c.fail(BLOCKING_CMD, f"Findings {num}: a blocking row needs a `$ <command>` in Reproduce; got {repro[:50]!r}")
+            elif not command_was_run(cmd, all_commands(c)):
+                c.fail(BLOCKING_CMD, f"Findings {num}: its Reproduce command is not run in Evidence: {cmd[:60]!r}")
+        elif sev == "minor" and (not repro or is_placeholder_text(repro)):
+            c.fail(VERDICT_COUNTS, f"Findings {num}: Reproduce is empty or a placeholder (write n/a)")
+
+    # Attacks: `# | Attack | Command | Result` (the template), or the older `# | Attack | Result`.
+    atable = [ln for ln in doc.prose("Attacks") if ln.lstrip().startswith("|")]
+    ahead = split_row(atable[0]) if atable else None
+    acols = ["#", "Attack", "Command", "Result"] if ahead is not None and len(ahead) == 4 else ["#", "Attack", "Result"]
+    arows, aextra, aheader_ok = parse_table(doc, "Attacks", acols, c.fails, ATTACKS)
+    none_enum = any(x == "Attacks: none enumerated" for x in aextra)
+    if "Attacks" in doc.sections:
+        if aheader_ok and none_enum:
+            c.fail(ATTACKS, "Attacks: both a table and `Attacks: none enumerated`")
+        elif not aheader_ok and not none_enum and not any(f[0] == ATTACKS for f in c.fails):
+            c.fail(ATTACKS, "Attacks: needs at least one row, or the line `Attacks: none enumerated`")
+        elif aheader_ok and not arows:
+            c.fail(ATTACKS, "Attacks: the table has no rows")
+    seen = set()
+    for r in arows:
+        num, attack, result = r[0], r[1], r[-1]
+        if not re.fullmatch(r"A\d+", num) or num in seen:
+            c.fail(ATTACKS, f"Attacks: row id must be a unique A<n>; got {num[:20]!r}")
+        seen.add(num)
+        for label, val in (("Attack", attack), ("Result", result)):
+            if not val or is_placeholder_text(val):
+                c.fail(ATTACKS, f"Attacks {num}: {label} is empty or a placeholder")
+        if len(r) == 4 and parse_command(r[2]) is None:
+            c.fail(ATTACKS, f"Attacks {num}: Command must be a `$ <command>`; got {r[2][:40]!r}")
+        c.attack_rows.append(attack)
+    attacks = len(arows)
+
+    if counts is not None:
+        if counts != (blocking, minor, attacks):
+            c.fail(VERDICT_COUNTS, f"Counts say blocking/minor/attacks {counts}; the tables hold {(blocking, minor, attacks)}")
+        if verdict == "approve" and counts[0] != 0:
+            c.fail(VERDICT_COUNTS, "Verdict approve needs blocking=0")
+        if verdict in ("approve with fixes", "reject") and counts[0] < 1:
+            c.fail(VERDICT_COUNTS, f"Verdict {verdict} needs blocking of at least 1")
+
+
+def check_research(c: Ctx):
+    doc = c.doc
+    date = c.fields.get("Date", "")
+    ok = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", date))
+    if ok:
+        try:
+            datetime.date.fromisoformat(date)
+        except ValueError:
+            ok = False
+    if not ok:
+        c.fail(CLAIMS, f"`Date:` must be a real YYYY-MM-DD date; got {date[:30]!r}")
+    rows, extra, header_ok = parse_table(doc, "Claims", ["Claim", "Source", "Kind", "Status"], c.fails, CLAIMS)
+    if "Claims" in doc.sections and not header_ok and not any(f[0] == CLAIMS for f in c.fails):
+        c.fail(CLAIMS, "Claims: needs the table header row `| Claim | Source | Kind | Status |`")
+    if header_ok and not rows:
+        if "None." in extra and c.status in ("BLOCKED", "NEEDS_CONTEXT"):
+            pass
+        else:
+            c.fail(CLAIMS, f"Claims: the table has no rows (None. is allowed only with Status BLOCKED or NEEDS_CONTEXT; this is {c.status})")
+    for i, (claim, source, kind, status) in enumerate(rows, 1):
+        for label, val in (("Claim", claim), ("Source", source)):
+            if not val or is_placeholder_text(val):
+                c.fail(CLAIMS, f"Claims row {i}: {label} is empty or a placeholder")
+        if kind not in CLAIM_KINDS:
+            c.fail(CLAIMS, f"Claims row {i}: Kind must be one of {', '.join(CLAIM_KINDS)}; got {kind[:30]!r}")
+        if status not in ("verified", "unverified"):
+            c.fail(CLAIMS, f"Claims row {i}: Status must be verified or unverified; got {status[:30]!r}")
+
+
+def check_diagnose(c: Ctx):
+    cause = c.fields.get("Cause", "")
+    if cause not in ("proven", "unproven"):
+        c.fail(DIAGNOSE, f"`Cause:` must be exactly proven or unproven; got {cause[:30]!r}")
+    elif cause == "unproven" and c.status in ("DONE", "DONE_WITH_CONCERNS"):
+        c.fail(DIAGNOSE, f"an unproven cause cannot be Status {c.status}; return NEEDS_CONTEXT")
+    for name in ("Symptom", "Root cause", "Fix"):
+        v = c.fields.get(name, "")
+        if not v or is_placeholder_text(v):
+            c.fail(DIAGNOSE, f"`{name}:` is empty or a placeholder")
+    cmd = parse_command(c.fields.get("Reproduce", ""))
+    if cmd is None:
+        c.fail(DIAGNOSE, f"`Reproduce:` must be `$ <command>`; got {c.fields.get('Reproduce', '')[:50]!r}")
+    elif not command_was_run(cmd, all_commands(c)):
+        c.fail(DIAGNOSE, f"the Reproduce command is not run in Evidence: {cmd[:60]!r}")
+
+
+def check_plan(c: Ctx):
+    doc = c.doc
+    plan = c.fields.get("Plan", "")
+    if not valid_relpath(plan):
+        c.fail(PLAN_SIZE, f"`Plan:` must be one repo-relative path; got {plan[:50]!r}")
+    rows, extra, header_ok = parse_table(doc, "Tasks", ["Task", "Tier", "Files"], c.fails, PLAN_SIZE)
+    if "Tasks" in doc.sections and not header_ok and not any(f[0] == PLAN_SIZE for f in c.fails):
+        c.fail(PLAN_SIZE, "Tasks: needs the table header row `| Task | Tier | Files |`")
+    if header_ok and not rows and not ("None." in extra and c.status in ("BLOCKED", "NEEDS_CONTEXT")):
+        c.fail(PLAN_SIZE, "Tasks: the table has no rows")
+    for i, (task, tier, files) in enumerate(rows, 1):
+        if task != str(i):
+            c.fail(PLAN_SIZE, f"Tasks: row {i} must be numbered {i}; got {task[:20]!r}")
+        if not re.fullmatch(r"T[1-4](\s.*)?", tier):
+            c.fail(PLAN_SIZE, f"Tasks row {i}: Tier must start with T1 to T4; got {tier[:30]!r}")
+        spans = re.findall(r"`([^`]*)`", files)
+        if (spans and not all(valid_relpath(s) for s in spans)) or (not spans and (not files or _ANGLE.search(files))):
+            c.fail(PLAN_SIZE, f"Tasks row {i}: Files must name repo-relative paths; got {files[:50]!r}")
+    size = c.fields.get("Size", "")
+    m = re.fullmatch(r"(\d+) tasks?; (\S.*)", size)
+    if not m:
+        c.fail(PLAN_SIZE, f"`Size:` must be `<n> tasks; <none, or a reason>`; got {size[:60]!r}")
+        return
+    n, reason = int(m.group(1)), m.group(2).strip()
+    if n != len(rows):
+        c.fail(PLAN_SIZE, f"`Size:` says {n} tasks; the Tasks table has {len(rows)}")
+    if n > 15:
+        c.fail(PLAN_SIZE, f"{n} tasks is over 15: split into file-disjoint plans")
+    elif n > 12 and reason.lower().rstrip(".") == "none":
+        c.fail(PLAN_SIZE, f"{n} tasks is over 12: `Size:` must give a reason, not none")
+
+
+def check_orchestrate(c: Ctx):
+    doc = c.doc
+    rows, extra, header_ok = parse_table(doc, "Children", ["Child", "Route", "Report", "Exit"], c.fails, HEADINGS)
+    if "Children" in doc.sections and not header_ok and not any(f[0] == HEADINGS and f[1].startswith("Children") for f in c.fails):
+        c.fail(HEADINGS, "Children: needs the table header row `| Child | Route | Report | Exit |`")
+    if header_ok and not rows and not ("None." in extra and c.status in ("BLOCKED", "NEEDS_CONTEXT")):
+        c.fail(HEADINGS, "Children: the table has no rows (None. is allowed only with Status BLOCKED or NEEDS_CONTEXT)")
+    for i, (child, route, report, exit_code) in enumerate(rows, 1):
+        if not child or is_placeholder_text(child):
+            c.fail(HEADINGS, f"Children row {i}: Child is empty or a placeholder")
+        if not re.fullmatch(r"\S+ model=\S+( effort=\S+)?( .*)?", route):
+            c.fail(HEADINGS, f"Children row {i}: Route must be a resolve-route line `<agent> model=<m> effort=<e>`; got {route[:50]!r}")
+        rp = report.strip("`")
+        if not valid_relpath(rp):
+            c.fail(HEADINGS, f"Children row {i}: Report must be a repo-relative path; got {report[:50]!r}")
+        if not re.fullmatch(r"\d+", exit_code):
+            c.fail(HEADINGS, f"Children row {i}: Exit must be a whole number; got {exit_code[:20]!r}")
+    rulings = [re.sub(r"^[-*]\s+", "", ln.strip()) for ln in doc.prose("Rulings I made")]
+    if not rulings:
+        c.fail(HEADINGS, "`## Rulings I made` is empty (write None.)")
+    elif rulings != ["None."]:
+        for ln in rulings:
+            if not re.fullmatch(r"Ruling: .+? — .+? — .+", ln) or is_unfilled_value(ln):
+                c.fail(HEADINGS, f"a ruling must read `Ruling: <decision> — <why> — <cost if wrong>`; got {ln[:60]!r}")
+
+
+# --- contract rules (design B3) -----------------------------------------------
+
+
+class Brief:
+    """What the validator reads from the brief (`--handoff`): TDD, locked paths, Files, the attack list."""
+
+    def __init__(self, text: str):
+        self.lines = text.replace("\r\n", "\n").split("\n")
+        self.tdd = None
+        for ln in self.lines:
+            m = re.match(r"^\s*(?:[-*]\s+)?(?:\*\*)?TDD(?::\*\*|\*\*:|:)\s*(yes|no)\b", ln, re.IGNORECASE)
+            if m:
+                self.tdd = m.group(1).lower() == "yes"
+                break
+        self.fix = False  # a fix round: the `Objective:` starts `Fix findings`, or `Fix finding F<n>`
+        for ln in self.lines:
+            m = re.match(r"^\s*(?:[-*]\s+)?(?:\*\*)?Objective(?::\*\*|\*\*:|:)\s*(.*)$", ln, re.IGNORECASE)
+            if m:
+                self.fix = bool(re.match(r"fix (?:findings\b|finding F\d)", m.group(1).strip().lstrip("*").strip(), re.IGNORECASE))
+                break
+        self.base = None
+        self.bad_base = None
+        for ln in self.lines:
+            m = re.match(r"^Base:\s*(.*?)\s*$", ln)
+            if m:
+                ok = re.fullmatch(r"`?([0-9a-f]{7,40})`?", m.group(1))
+                self.base = ok.group(1) if ok else None
+                self.bad_base = None if ok else m.group(1)
+                break
+        self.trailer = None  # `Commit trailer: Task: <id>`: only commits tagged with another id are a sibling seat's
+        for ln in self.lines:
+            m = re.match(rf"^Commit trailer:\s*Task:\s*`?({TRAILER_ID})`?\s*(?:;.*)?$", ln)
+            if m:
+                self.trailer = m.group(1)
+                break
+        self.locked = self._locked()
+        self.files = self._files()
+        self.attacks = []
+        self.attack_marker = False
+        for name in ATTACK_MARKERS:
+            if self._marker(name)[0] is not None:
+                self.attack_marker = True
+            self.attacks += self._items(name)
+
+    def _locked(self):
+        """Paths after `Tests: locked` (or the SDD bullet forms `- **Tests:** locked ...`), plus indented continuation lines."""
+        out = []
+        for i, ln in enumerate(self.lines):
+            m = re.match(r"^\s*(?:[-*]\s+)?(?:\*\*)?Tests(?::\*\*|\*\*:|:)\s*locked\b(.*)$", ln)
+            if not m:
+                continue
+            text = m.group(1)
+            for nxt in self.lines[i + 1 :]:
+                if nxt[:1] in (" ", "\t") and nxt.strip() and self._bullet(nxt) is None:
+                    text += " " + nxt.strip()
+                else:
+                    break
+            out += [t.strip("`'\"") for t in re.split(r"[\s,]+", text.strip()) if t.strip("`'\",")]
+        return out
+
+    @staticmethod
+    def _bullet(ln: str):
+        m = re.match(r"^\s*(?:[-*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*\S)\s*$", ln)
+        return m.group(1) if m else None
+
+    def _marker(self, name: str):
+        """Index of the line that opens the field `name` (`Name:`, `**Name:**`, or a heading), plus its inline text."""
+        pat = re.compile(rf"^\s*(?:#{{1,6}}\s+)?(?:\*\*)?(?:{name})(?:(?::\*\*|\*\*:|:)\s*(.*?)|(?:\*\*)?)\s*$", re.IGNORECASE)
+        for i, ln in enumerate(self.lines):
+            m = pat.match(ln)
+            if m and (ln.lstrip().startswith(("#", "*")) or ":" in ln):
+                return i, m.group(1) or ""
+        return None, ""
+
+    def _items(self, name: str):
+        i, inline = self._marker(name)
+        if i is None:
+            return []
+        items = [inline] if inline else []
+        base_indent = None
+        rest = self.lines[i + 1 :]
+        for j, ln in enumerate(rest):
+            if not ln.strip():
+                # a loose list: blank lines between items do not end it while a bullet follows
+                nxt = next((x for x in rest[j + 1 :] if x.strip()), None)
+                if items and (nxt is None or self._bullet(nxt) is None):
+                    break
+                continue
+            b = self._bullet(ln)
+            indent = len(ln) - len(ln.lstrip())
+            if b is not None and (base_indent is None or indent <= base_indent):
+                base_indent = indent if base_indent is None else base_indent
+                items.append(b)
+            elif items and (b is not None or ln[:1] in (" ", "\t")):
+                items[-1] += " " + (b if b is not None else ln.strip())  # a sub-bullet or wrapped line belongs to its item
+            else:
+                break
+        return items
+
+    def _files(self):
+        i, inline = self._marker("Files")
+        if i is None:
+            return []
+        raw = [inline] if inline else []
+        for ln in self.lines[i + 1 :]:
+            if not ln.strip():
+                if raw:
+                    break
+                continue
+            b = self._bullet(ln)
+            if b is None:
+                if raw and ln[:1] in (" ", "\t"):
+                    continue  # a wrapped bullet: its entry is the first line
+                break
+            raw.append(b)
+        out = []
+        for r in raw:
+            r = re.sub(r"^(?:Create|Modify|Test|Read|Delete|Rename)\s*:\s*", "", r, flags=re.IGNORECASE)
+            for span in re.findall(r"`([^`]+)`", r) or r.split()[:1]:
+                span = re.sub(r":\d+(?:-\d+)?$", "", span.strip())
+                if span:
+                    out.append(span)
+        return out
+
+
+ATTACK_MARKERS = (r"Attack list", r"Attacks(?: to run)?", r"Review Focus")
+
+
+def covers(entry: str, path: str) -> bool:
+    """`entry` (a file, a directory or a glob) names `path`."""
+    entry = entry.strip().strip("`")
+    if entry == path:
+        return True
+    if any(ch in entry for ch in "*?["):
+        return fnmatch.fnmatch(path, entry)
+    return path.startswith(entry.rstrip("/") + "/")
+
+
+def names_path(text: str, path: str) -> bool:
+    """`path` appears in `text` as a whole path (not as part of a longer one)."""
+    return bool(re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![\w/-]|\.\w)", text))
+
+
+def contract_field(c: Ctx, name: str):
+    """A contract field's value: from the header, else the first `Name: value` line outside any fence.
+
+    A report filled in as the templates lay it out keeps some of these lines below a blank line (or
+    under a `## ` heading), outside the header block; they still count.
+    """
+    if name in c.fields:
+        return c.fields[name]
+    pat = re.compile(rf"^{re.escape(name)}:(?: (.*))?$")
+    for i, ln in enumerate(c.doc.lines):
+        if c.doc.infence[i]:
+            continue
+        m = pat.match(ln.rstrip())
+        if m:
+            return (m.group(1) or "").strip()
+    return None
+
+
+NONE_VALUES = ("none", "n/a", "")
+
+
+def is_none_value(v: str) -> bool:
+    return v.strip().rstrip(".").strip().lower() in NONE_VALUES
+
+
+_RED_RUN_PATTERN = False  # False: not read yet; None: no `[red_run] pattern`
+
+
+def red_run_pattern(start):
+    """The `[red_run] pattern` regex (None when unset), read through orchkit.config; loaded once, only when a
+    Red run's output matches no built-in profile. A pattern that is not a valid regex is a config error that names the key.
+    The file is the main worktree's (the git common dir's parent), never the judged worktree's own: an executor cannot commit
+    `[red_run] pattern = "."` beside its work and pass its own Red run."""
+    global _RED_RUN_PATTERN
+    if _RED_RUN_PATTERN is False:
+        root = str(HERE.parent)  # the plugin root, which holds the orchkit package
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import contextlib
+        import io
+        from orchkit import config as orchkit_config
+        from orchkit import roots as orchkit_roots
+
+        main = orchkit_roots.project_root(start or Path.cwd())  # git rev-parse --git-common-dir, its parent
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):  # the loader notes a missing config on stderr
+                cfg = orchkit_config.load(start=main)
+        except orchkit_config.ConfigError as exc:
+            raise common.SupespecError(f"orchkit config: {exc}") from exc
+        raw = cfg["red_run"]["pattern"]
+        try:
+            _RED_RUN_PATTERN = re.compile(raw, re.MULTILINE) if raw else None
+        except re.error as exc:
+            raise common.SupespecError(f"orchkit config: red_run.pattern: not a valid regex ({exc})") from exc
+    return _RED_RUN_PATTERN
+
+
+def check_red_run(c: Ctx, brief):
+    if c.status in ("BLOCKED", "NEEDS_CONTEXT"):
+        return  # a refusal wrote no test: it has no Red run to need, and none to judge
+    value = contract_field(c, "Red run")
+    need = brief is not None and brief.tdd is True
+    if value is None or not value.strip():
+        if need:
+            c.fail(RED_RUN, "the handoff says `TDD: yes`; the report needs a `Red run:` line (command, failing count, expected-failure messages)")
+        return
+    if value.strip().lower().startswith("n/a"):
+        if need:
+            c.fail(RED_RUN, "the handoff says `TDD: yes`; `Red run: n/a` is not allowed")
+        return
+    if not (re.search(r"`[^`]+`", value) or re.search(r"\$ \S", value)):
+        c.fail(RED_RUN, "`Red run:` names no command (write it in backticks)")
+    counts = [int(x) for x in re.findall(r"(\d+)\s+(?:failed|failing|failures?)\b", value, re.IGNORECASE)]
+    counts += [int(x) for x in re.findall(r"\b(?:failed|failing|failures?)\s*[=:]?\s*(\d+)", value, re.IGNORECASE)]
+    if not counts or max(counts) < 1:
+        c.fail(RED_RUN, "`Red run:` states no failing count of at least 1")
+    # each named command is judged on its own output: one command's build or load error is never hidden by another's assertion failure
+    cmds = {k.lstrip("$ ").strip() for k in re.findall(r"`([^`]+)`", value)}
+    why = None
+    judged = False
+    for k in sorted(cmds):
+        runs = [(cmd, "\n".join(outs)) for blk in (c.evidence or []) for cmd, outs in blk if cmd.lstrip("$ ").strip() == k]
+        runs = [(cmd, out) for cmd, out in runs if out.strip()]
+        if not runs:
+            continue
+        judged = True
+        # each run of the command is judged on its own output (joined, a later green run would hide the red one):
+        # a green run (no failure in its runner profile: see run_is_green) is the restored run of a fix round and is skipped; any other run that is no red run refuses
+        red = False
+        green_why = None
+        why = None
+        for cmd, out in runs:
+            w = classify_red_run(out, has_full_flags(cmd), lambda: red_run_pattern(c.repo))
+            if w is None:
+                red = True
+                continue
+            if run_is_green(out, has_full_flags(cmd), lambda: red_run_pattern(c.repo)):
+                green_why = green_why or w
+                continue
+            why = w
+            break
+        if why is None and not red:
+            why = green_why
+        if why:
+            break
+    if not judged:
+        why = RED_RUN_NEEDS
+    if why:
+        c.fail(RED_RUN, f"`Red run:` evidence: {why}; only assertion failures against stubs count, never a load or collection error")
+
+
+DOC_SUFFIXES = (".md", ".mdx", ".rst", ".txt", ".adoc")
+
+
+def check_revert_check(c: Ctx, brief):
+    """A fix round's report proves the test fails with the fix reverted and passes restored (design B1)."""
+    if c.status in ("BLOCKED", "NEEDS_CONTEXT") or brief is None or not brief.fix:
+        return
+    value = contract_field(c, "Revert check")
+    if value is None or not value.strip():
+        c.fail(REVERT_CHECK, "the handoff objective starts `Fix findings`; the report needs a `Revert check:` line (the command, run with the fix reverted and restored)")
+        return
+    if value.strip().lower().startswith("n/a"):
+        docs_only = bool(brief.files) and all(f.lower().endswith(DOC_SUFFIXES) for f in brief.files)
+        if not docs_only:
+            c.fail(REVERT_CHECK, "`Revert check: n/a` is allowed only when every file in the handoff Files is a doc (.md, .mdx, .rst, .txt, .adoc)")
+        elif not value.strip()[3:].strip(" :-;,."):
+            c.fail(REVERT_CHECK, "`Revert check: n/a` needs a reason after it")
+        return
+    cmds = {k.lstrip("$ ").strip() for k in re.findall(r"`([^`]+)`", value)}
+    if not cmds:
+        c.fail(REVERT_CHECK, "`Revert check:` names no command (write it in backticks)")
+        return
+    # one named command is proven when its evidence runs show a valid red run (assertion failures only) and, after it, a last run with no failure
+    why = []
+    for k in sorted(cmds):
+        runs = [(cmd, "\n".join(outs)) for blk in (c.evidence or []) for cmd, outs in blk if cmd.lstrip("$ ").strip() == k]
+        if not runs:
+            why.append(f"Evidence has no run of `{k[:60]}`")
+            continue
+        flags = any(has_full_flags(cmd) for cmd, _ in runs)
+        reds = [i for i, (_, o) in enumerate(runs) if classify_red_run(o, has_full_flags(runs[i][0]), lambda: red_run_pattern(c.repo)) is None]
+        if not reds:
+            first = classify_red_run(runs[0][1], flags, lambda: red_run_pattern(c.repo))
+            why.append(f"`{k[:60]}` has no revert run that failed on assertions: {first or 'no failing run'}")
+            continue
+        last = len(runs) - 1
+        if last <= reds[0] or not run_is_green(runs[last][1], has_full_flags(runs[last][0]), lambda: red_run_pattern(c.repo)):
+            why.append(f"`{k[:60]}` has no restored run after the revert run that is green (0 failed and at least 1 passed; a runner with no counts: no failure shown)")
+            continue
+        return
+    c.fail(REVERT_CHECK, "`Revert check:` evidence: " + "; ".join(why) + "; a load or collection error never counts as the revert run")
+
+
+def check_pre_existing(c: Ctx):
+    value = contract_field(c, "Pre-existing failures")
+    if value is None or is_none_value(value):
+        return
+    base_cmds = [(cmd, outs) for blk in (c.evidence or []) for cmd, outs in blk if re.search(r"(?<![A-Za-z])base(?![a-z])", cmd, re.IGNORECASE)]
+    out_text = "\n".join(o for _, outs in base_cmds for o in outs)
+    if not base_cmds or not out_text.strip() or out_text.strip() == NO_OUTPUT:
+        c.fail(PRE_EXISTING, "`Pre-existing failures:` lists failures but Evidence has no BASE run (a command whose line names the base, with its output)")
+        return
+    ids = set(re.findall(r"`([^`]+)`", value)) | {t.strip("`,.;") for t in re.findall(r"\S+::\S+", value)}
+    for tid in sorted(ids):
+        if tid not in out_text:
+            c.fail(PRE_EXISTING, f"the listed failure {tid!r} does not appear in the output of the BASE run")
+
+
+def own_commit_files(c: Ctx, base: str, end: str, trailer: str):
+    """Files of the commits in Base..end except a sibling seat's (exactly one `Task: <id>` trailer naming another id).
+    None (use the whole-range diff) when git cannot say or a merge commit is in range: fail closed."""
+    repo = str(c.repo)
+    if git_lines(repo, "rev-list", "--min-parents=2", f"{base}..{end}", "--") != []:
+        return None
+    shas = git_lines(repo, "rev-list", "--reverse", f"{base}..{end}", "--")
+    if shas is None:
+        return None
+    out: list[str] = []
+    for sha in shas:
+        trailers = git_lines(repo, "log", "-1", "--format=%(trailers:key=Task,unfold)", sha)
+        if trailers is None:
+            return None
+        ids = [re.fullmatch(TRAILER_LINE, t) for t in trailers]  # the brief's id grammar: anything else is malformed
+        if len(ids) == 1 and ids[0] and ids[0].group(1) != trailer:
+            continue  # a sibling seat's (or the controller's) commit
+        files = git_lines(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "--no-renames", sha, "--")
+        if files is None:
+            return None
+        out += [f for f in files if f not in out]
+    return out
+
+
+def changed_files(c: Ctx, brief=None):
+    """Files the task changed: the commit range under --repo, or `## Files touched` for `Commit: none`."""
+    commit = c.fields.get("Commit", "").strip()
+    if commit == "none":
+        out = []
+        for ln in c.doc.prose("Files touched"):
+            m = re.match(r"- `([^`\s]+)`", ln)
+            if m:
+                out.append(m.group(1))
+        return out
+    if c.repo is None:
+        return None  # no --repo: the diff cannot be read, so scope-extension and locked-tests are not checked
+    sha = r"[0-9a-f]{7,40}"
+    if not re.fullmatch(rf"{sha}|{sha}\.\.\.?{sha}", commit):
+        return None  # `Commit:` is already failed by check_implement; never hand an unchecked value to git
+    base = getattr(brief, "base", None)
+    end = re.split(r"[.]{2,3}", commit)[-1]
+    if base and getattr(brief, "trailer", None):
+        own = own_commit_files(c, base, end, brief.trailer)
+        if own is not None:
+            return own
+    if base:  # the handoff's Base sees checkpoint commits too, whatever start the report's Commit range names
+        args = ["diff", "--name-only", "--no-renames", f"{base}..{end}", "--"]
+    elif re.fullmatch(sha, commit):
+        args = ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "--no-renames", commit, "--"]
+    else:
+        args = ["diff", "--name-only", "--no-renames", commit, "--"]
+    p = subprocess.run(["git", "-C", str(c.repo), *args], capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        c.fail(SCOPE_EXT, f"git {' '.join(args[:2])} for Commit {commit!r} failed: {p.stderr.strip()[:80]}")
+        return None
+    return [ln for ln in p.stdout.split("\n") if ln.strip()]
+
+
+def check_scope_and_locked(c: Ctx, brief):
+    if brief is None:
+        return
+    changed = changed_files(c, brief)
+    if changed is None:
+        return
+    ext = contract_field(c, "Scope extension") or ""
+    allowed = list(brief.files)
+    if c.report_rel:
+        allowed.append(c.report_rel)
+    for path in changed:
+        if any(covers(a, path) for a in allowed):
+            continue
+        if not is_none_value(ext) and names_path(ext, path):
+            continue
+        c.fail(SCOPE_EXT, f"{path!r} changed outside the handoff Files and is not named in `Scope extension:`")
+    for path in changed:
+        for lock in brief.locked:
+            if covers(lock, path):
+                c.fail(LOCKED, f"{path!r} is a locked test path (a modify, rename or delete counts as touching it)")
+                break
+
+
+def check_gate(c: Ctx):
+    gate = contract_field(c, "Gate")
+    text_hits = [
+        ln for i, ln in enumerate(c.doc.lines)
+        if not c.doc.infence[i] and re.search(r"not\s+run\s+to\s+completion", ln, re.IGNORECASE)
+    ]
+    deferred_ok = False
+    if gate is not None:
+        m = re.fullmatch(r"(passed|deferred-to-controller)(?:\s+(.*\S))?", gate.strip())
+        if not m:
+            c.fail(GATE, f"`Gate:` must be `passed <cmd>` or `deferred-to-controller <cmd>`; got {gate[:60]!r}")
+        elif not m.group(2) or is_placeholder_text(m.group(2)) or m.group(2).strip("`").strip().lower() in ("", "n/a", "none", "none."):
+            c.fail(GATE, f"`Gate: {m.group(1)}` needs the command it names")
+        else:
+            deferred_ok = m.group(1) == "deferred-to-controller"
+    if text_hits and not deferred_ok:
+        c.fail(GATE, "the report says the gate was \"not run to completion\" without `Gate: deferred-to-controller <cmd>`")
+
+
+def norm_text(s: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[`*_]", "", s)).strip().lower()
+
+
+def check_attack_coverage(c: Ctx, brief):
+    if brief is None:
+        return
+    rows = [norm_text(a) for a in c.attack_rows]
+    if not brief.attack_marker and not rows:
+        # an SDD reviewer prompt has no attack-list label: the reviewer's own logged attacks are all there is to require
+        c.fail(ATTACK_COVER, "the brief names no attack list and the report logs no attack of its own (at least one is required)")
+    for item in brief.attacks:
+        key = norm_text(item)
+        if not key:
+            continue
+        probes = [key[:60]]
+        label = re.split(r":|\s[—-]\s|\.\s", key, maxsplit=1)[0].strip()
+        if len(label) >= 8:
+            probes.append(label)  # a reviewer may name the item by its leading label
+        if not any(any(pr in r for pr in probes) or (len(r) >= 12 and r in key) for r in rows):
+            c.fail(ATTACK_COVER, f"no logged attack covers the brief item {item[:70]!r}")
+
+
+def check_implement_contract(c: Ctx, brief):
+    check_red_run(c, brief)
+    check_revert_check(c, brief)
+    check_pre_existing(c)
+    check_scope_and_locked(c, brief)
+    check_gate(c)
+
+
+def check_reply(c: Ctx, reply: str):
+    lines = reply.replace("\r\n", "\n").rstrip("\n").split("\n") if reply.strip() else []
+    first = next((i for i, ln in enumerate(lines) if ln.startswith("Rulings needed:")), None)
+    ruling_lines = [lines[first]] if first is not None else []
+    counted = [ln for i, ln in enumerate(lines) if i != first]  # only the first such line is exempt
+    chars = len("\n".join(counted))
+    if len(counted) > REPLY_MAX_LINES:
+        c.fail(REPLY_CAP, f"the reply has {len(counted)} lines, not counting `Rulings needed:`; the cap is {REPLY_MAX_LINES}")
+    if chars > REPLY_MAX_CHARS:
+        c.fail(REPLY_CAP, f"the reply has {chars} characters, not counting `Rulings needed:`; the cap is {REPLY_MAX_CHARS}")
+    value = contract_field(c, "Rulings needed")
+    if value is None or is_none_value(value):
+        return
+    if not ruling_lines:
+        c.fail(RULINGS, "the report lists rulings needed but the reply has no `Rulings needed:` line")
+        return
+    line = norm_text(" ".join(ruling_lines))
+    for ruling in (r.strip() for r in re.split(r";", value)):
+        if ruling and not re.search(r"(?<!\w)" + re.escape(norm_text(ruling).rstrip(".")) + r"(?!\w)", line):
+            c.fail(RULINGS, f"the report's ruling {ruling[:60]!r} is missing from the reply's `Rulings needed:` line")
+
+
+# --- handoff ----------------------------------------------------------------
+
+
+def check_handoff(doc: Doc, fails):
+    def fail(msg):
+        fails.append((HANDOFF, msg))
+
+    lines = doc.lines
+    if not lines or not lines[0].startswith("Handoff:"):
+        fail("line 1 must be `Handoff: <task name>`")
+        return
+    task_head = None
+    for i, name in doc.heads:
+        if name == "Task":
+            task_head = i
+            break
+    # re-scan headings: Doc ignores the last line only when it is a Report line
+    if task_head is None:
+        fail("missing heading `## Task`")
+        head_end = len(lines)
+    else:
+        head_end = task_head
+    fields: dict[str, str] = {}
+    prev = None
+    count = 0  # core header lines; the optional contract fields and the standing sentence are not counted
+    for i in range(head_end):
+        ln = lines[i]
+        if not ln.strip():
+            continue
+        if ln.strip() == STANDING_SENTENCE:
+            prev = None
+            continue
+        m = re.match(r"^([A-Za-z][A-Za-z -]*):(?: (.*))?$", ln)
+        if not m:
+            if prev is not None and ln[:1] in (" ", "\t"):
+                fields[prev] += " " + ln.strip()
+                if prev not in HANDOFF_OPTIONAL:
+                    count += 1
+                continue
+            count += 1
+            fail(f"header line {i + 1} is not `Name: value`: {ln[:60]!r}")
+            continue
+        if m.group(1) not in HANDOFF_OPTIONAL:
+            count += 1
+        if m.group(1) in fields:
+            fail(f"header field {m.group(1)!r} appears twice")
+            continue
+        fields[m.group(1)] = (m.group(2) or "").strip()
+        prev = m.group(1)
+    if count > 10:
+        fail(f"the header holds {count} core lines; the limit is 10 (Constraints, Tests, Mode, Cause, Base, Commit trailer, Checkpoint and the standing checkpoint sentence are not counted)")
+    for name in ("Handoff", "Objective", "Source", "Worktree path", "Report path"):
+        v = fields.get(name)
+        if v is None:
+            fail(f"missing header field `{name}:`")
+        elif not v:
+            fail(f"header field `{name}:` is empty")
+    for name, v in fields.items():
+        if is_unfilled_value(v):
+            fail(f"header field `{name}:` still holds a template placeholder: {v[:60]!r}")
+    for bad in ("Status", "Report"):
+        if bad in fields:
+            fail(f"a Task Handoff has no `{bad}:` line")
+    if "Base" in fields and not re.fullmatch(r"`?[0-9a-f]{7,40}`?", fields["Base"]):
+        fail(f"`Base:` must be a commit sha; got {fields['Base'][:50]!r}")
+    wt = fields.get("Worktree path", "")
+    if re.search(r"\bat base\b", wt):
+        at = WORKTREE_AT_BASE.fullmatch(wt)
+        if at is None:
+            fail(f"`Worktree path:` takes `<path> at base <sha>`, a 7-40 hex sha last; got {wt[:50]!r}")
+        else:
+            wt = at.group(1)
+    if wt and not wt.startswith("/"):
+        fail(f"`Worktree path:` must be absolute; got {wt[:50]!r}")
+    rp = fields.get("Report path", "")
+    if rp:
+        if not valid_relpath(rp):
+            fail(f"`Report path:` must be repo-relative; got {rp[:50]!r}")
+        elif BASENAME_GUARD.match(rp.rsplit("/", 1)[-1]):
+            fail(f"the Report path basename must not start with report, summary, findings or analysis: {rp!r}")
+    for i, ln in enumerate(lines):
+        if not doc.infence[i] and re.match(r"^(Status|Report):", ln):
+            fail(f"line {i + 1}: a Task Handoff has no Status or Report line")
+    if task_head is None:
+        return
+    # A handoff holds nothing after `## Task`, so the section runs to the end of the file: a verbatim
+    # plan block may carry its own `## Task N` heading, at any depth.
+    body = lines[task_head + 1 :]
+    text_lines = [ln for ln in body if ln.strip()]
+    if not text_lines:
+        fail("`## Task` is empty")
+        return
+    for ln in text_lines:
+        if is_unfilled_value(ln):
+            fail(f"template placeholder text left in `## Task`: {ln.strip()[:60]!r}")
+    plan_task = any(task_heading_id(ln) for ln in text_lines)
+    has_files = any(re.match(r"^(\*\*Files:\*\*|Files:|#{2,4}\s+Files\b)", ln) for ln in text_lines)
+    has_steps_marker = any(re.match(r"^(\*\*Steps:\*\*|Steps:|#{2,4}\s+Steps\b)", ln) for ln in text_lines)
+    has_checkbox = any(re.match(r"^- \[[ xX]\]", ln) for ln in text_lines)
+    if not has_files:
+        fail("`## Task` has no Files field")
+    if plan_task:
+        if not has_checkbox:
+            fail("the plan task block has no `- [ ]` step")
+        return
+    if not has_steps_marker or not has_checkbox:
+        fail("`## Task` has no Steps field with `- [ ]` steps")
+    tier = [ln for ln in text_lines if ln.startswith("Tier:")]
+    if not tier or not re.match(r"^Tier: T[1-4]\b", tier[0]):
+        fail("`## Task` needs a `Tier: T<n> <label> — <reason>` line")
+    chk = [ln for ln in text_lines if ln.startswith("Check command:")]
+    if not chk or parse_command(chk[0][len("Check command:"):].strip()) is None:
+        fail("`## Task` needs a `Check command: `$ <command>`` line")
+
+
+# --- driver -----------------------------------------------------------------
+
+
+def validate(text: str, path: str, repo, expect_kind, brief=None, reply=None):
+    doc = Doc(text)
+    fails: list[tuple[str, str]] = []
+    is_handoff_text = bool(doc.lines) and doc.lines[0].startswith("Handoff:")
+    if expect_kind == "handoff" or (expect_kind is None and is_handoff_text):
+        check_handoff(doc, fails)
+        return fails, "handoff"
+    if is_handoff_text and expect_kind is not None:
+        return [(KIND_LINE, f"expected kind {expect_kind!r}, but the file is a Task Handoff")], None
+
+    c = Ctx(doc, path, repo, expect_kind)
+    if brief is not None and brief.bad_base is not None:
+        c.fail(HANDOFF, f"the brief's `Base:` must be a commit sha; got {brief.bad_base[:50]!r}")
+    check_first_lines(c)
+    c.fields = parse_header(doc, c.fails)
+    c.fields.pop("Status", None)
+    c.fields.pop("Kind", None)
+    check_state(c)
+    check_report_path(c)
+    check_outside_root(c)
+    parse_evidence(c)
+    if c.kind is not None:
+        check_headings_and_placeholders(c)
+        check_git_state(c, brief)
+        {
+            "implement": check_implement,
+            "review": check_review,
+            "research": check_research,
+            "diagnose": check_diagnose,
+            "plan": check_plan,
+            "orchestrate": check_orchestrate,
+        }[c.kind](c)
+        if c.kind == "implement":
+            check_implement_contract(c, brief)
+        if c.kind == "review":
+            check_attack_coverage(c, brief)
+        if reply is not None:
+            check_reply(c, reply)
+    return c.fails, c.kind
+
+
+def compose_reply(text: str, path: str, notes: list) -> str:
+    """The reply `--send` prints: the status line, the report path, the notes and the report's rulings."""
+    doc = Doc(text)
+    if doc.lines and doc.lines[0].startswith("Handoff:"):  # a handoff has no status or report line
+        return "\n".join(["Status: DONE", f"Report: {path}", *notes]) + "\n"
+    c = Ctx(doc, path, None, None)
+    c.fields = parse_header(doc, [])
+    report = next((ln.rstrip() for ln in reversed(doc.lines) if ln.startswith("Report: ")), f"Report: {path}")
+    lines = [doc.lines[0].rstrip() if doc.lines else "", report, *notes]
+    rulings = contract_field(c, "Rulings needed")
+    if rulings is not None and not is_none_value(rulings):
+        lines.append(f"Rulings needed: {rulings}")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv) -> int:
+    ap = argparse.ArgumentParser(prog="validate-report", description="Check an agent report against its template grammar.")
+    ap.add_argument("file", help="the report or Task Handoff to check")
+    ap.add_argument("--kind", choices=ALL_KINDS, help="require this kind")
+    ap.add_argument("--repo", help="re-run the git evidence commands in this directory and compare")
+    ap.add_argument("--handoff", help="the brief this report answers: switches on the rules that need it")
+    ap.add_argument("--reply", help="the agent's chat reply (`-` for stdin): switches on reply-cap and rulings-line")
+    ap.add_argument("--send", action="store_true", help="compose the reply from the report, check it, print it")
+    ap.add_argument("--note", action="append", default=[], metavar="LINE", help="with --send, one more reply line")
+    args = ap.parse_args(argv)
+    if args.send and args.reply is not None:
+        ap.error("--send composes the reply; it cannot be given with --reply")
+    if args.note and not args.send:
+        ap.error("--note needs --send")
+
+    repo = None
+    if args.repo is not None:
+        repo = Path(args.repo)
+        at = None if repo.is_dir() else WORKTREE_AT_BASE.fullmatch(args.repo.strip())
+        if at is not None:  # the whole `Worktree path:` value (`<path> at base <sha>`): the directory is the part before ` at base`
+            repo = Path(at.group(1))
+        if not repo.is_dir():
+            print(f"validate-report: --repo {args.repo} is not a directory", file=sys.stderr)
+            return 2
+        probe = subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+        if probe.returncode != 0:
+            print(f"validate-report: --repo {args.repo} is not a git work tree", file=sys.stderr)
+            return 2
+
+    raw = common.read_bytes(args.file)
+    try:
+        text = raw.decode("utf-8")
+        utf8_ok = True
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", errors="replace")
+        utf8_ok = False
+
+    brief = None
+    if args.handoff is not None:
+        btext = common.read_bytes(args.handoff).decode("utf-8", errors="replace")
+        if not btext.strip() or "\x00" in btext:
+            raise common.SupespecError(f"--handoff {args.handoff} is empty or not text: every brief rule would be silently off")
+        brief = Brief(btext)
+    reply = None
+    if args.reply is not None:
+        reply = sys.stdin.read() if args.reply == "-" else common.read_bytes(args.reply).decode("utf-8", errors="replace")
+    if args.send:
+        reply = compose_reply(text, args.file, args.note)
+
+    if brief is not None and repo is None:
+        print("SKIP scope-extension, locked-tests: no --repo, so the diff was not read (Commit: none uses Files touched)", file=sys.stderr)
+    fails, kind = validate(text, args.file, repo, args.kind, brief, reply)
+    if not utf8_ok:
+        fails.insert(0, (STATUS_FIRST, "the file is not valid UTF-8"))
+    if fails:
+        seen = set()
+        for check, msg in fails:
+            line = f"FAIL {check}: {msg}"
+            if line not in seen:
+                seen.add(line)
+                print(line, file=sys.stderr)
+        print(f"validate-report: {args.file} is invalid ({len(seen)} failure(s))", file=sys.stderr)
+        return 1
+    if args.send:  # stdout is the reply and nothing else
+        print(f"OK validate-report: {args.file} is a valid {kind}", file=sys.stderr)
+        sys.stdout.write(reply)
+        return 0
+    print(f"OK validate-report: {args.file} is a valid {kind}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except SystemExit:
+        raise
+    except common.SupespecError as exc:
+        print(f"validate-report: {exc}", file=sys.stderr)
+        sys.exit(2)
+    except BaseException as exc:  # a crash must never read as a pass or as a gate failure
+        print(f"validate-report: internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        sys.exit(2)

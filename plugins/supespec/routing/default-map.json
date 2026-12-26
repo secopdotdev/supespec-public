@@ -1,0 +1,216 @@
+{
+  "schema": 2,
+  "limits": {
+    "max_parallel": 5,
+    "wait_cap_seconds": 170
+  },
+  "agents": {
+    "supespec:reviewer-sonnet": {
+      "model": "sonnet",
+      "effort": "medium"
+    },
+    "supespec:auditor-opus": {
+      "model": "opus",
+      "effort": "high"
+    },
+    "supespec:executor-haiku": {
+      "model": "haiku",
+      "effort": "medium"
+    },
+    "supespec:executor-sonnet": {
+      "model": "sonnet",
+      "effort": "medium"
+    },
+    "supespec:executor-opus": {
+      "model": "opus",
+      "effort": "low"
+    },
+    "supespec:lookup-haiku": {
+      "model": "haiku",
+      "effort": "medium"
+    },
+    "supespec:researcher-sonnet": {
+      "model": "sonnet",
+      "effort": "low"
+    },
+    "supespec:debugger-sonnet": {
+      "model": "sonnet",
+      "effort": "high"
+    },
+    "supespec:orchestrator-sonnet": {
+      "model": "sonnet",
+      "effort": "medium"
+    }
+  },
+  "opus_seats": [
+    "root-cause"
+  ],
+  "tiers": {
+    "T1": {
+      "start": {
+        "agent": "supespec:executor-sonnet",
+        "model": "sonnet",
+        "effort": "medium"
+      },
+      "review": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "medium"
+      },
+      "review_gate": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "review_risk": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "round4": {
+        "agent": "supespec:executor-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "root-cause": {
+        "agent": "supespec:auditor-opus",
+        "model": "opus",
+        "effort": "medium"
+      }
+    },
+    "T2": {
+      "start": {
+        "agent": "supespec:executor-sonnet",
+        "model": "sonnet",
+        "effort": "medium"
+      },
+      "review": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "medium"
+      },
+      "review_gate": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "review_risk": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "round4": {
+        "agent": "supespec:executor-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "root-cause": {
+        "agent": "supespec:auditor-opus",
+        "model": "opus",
+        "effort": "medium"
+      }
+    },
+    "T3": {
+      "start": {
+        "agent": "supespec:executor-sonnet",
+        "model": "sonnet",
+        "effort": "medium"
+      },
+      "review": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "medium"
+      },
+      "review_consumers3": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "medium"
+      },
+      "review_gate": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "review_risk": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "round4": {
+        "agent": "supespec:executor-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "root-cause": {
+        "agent": "supespec:auditor-opus",
+        "model": "opus",
+        "effort": "medium"
+      }
+    },
+    "T4": {
+      "start": {
+        "agent": "supespec:executor-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "review": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "medium"
+      },
+      "review_gate": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "review_risk": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "round4": {
+        "agent": "supespec:executor-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "root-cause": {
+        "agent": "supespec:auditor-opus",
+        "model": "opus",
+        "effort": "medium"
+      }
+    }
+  },
+  "kinds": {
+    "research": {
+      "start": {
+        "agent": "supespec:researcher-sonnet",
+        "model": "sonnet",
+        "effort": "low"
+      },
+      "review": {
+        "agent": "supespec:reviewer-sonnet",
+        "model": "sonnet",
+        "effort": "medium"
+      },
+      "round4": {
+        "agent": "supespec:executor-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      }
+    },
+    "diagnosis": {
+      "start": {
+        "agent": "supespec:debugger-sonnet",
+        "model": "sonnet",
+        "effort": "high"
+      }
+    }
+  },
+  "flow": {
+    "plan_check": {
+      "agent": "supespec:lookup-haiku",
+      "model": "haiku",
+      "effort": "medium"
+    }
+  }
+}

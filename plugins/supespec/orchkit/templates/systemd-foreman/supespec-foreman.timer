@@ -1,0 +1,9 @@
+[Unit]
+Description=supespec foreman every @MINUTES@ minutes
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=@MINUTES@min
+
+[Install]
+WantedBy=timers.target

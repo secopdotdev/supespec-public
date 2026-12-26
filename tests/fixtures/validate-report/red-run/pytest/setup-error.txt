@@ -1,0 +1,13 @@
+E                                                                        [100%]
+==================================== ERRORS ====================================
+___________________________ ERROR at setup of test_x ___________________________
+
+    @pytest.fixture
+    def boom():
+>       raise ValueError("setup")
+E       ValueError: setup
+
+t_setup.py:4: ValueError
+=========================== short test summary info ============================
+ERROR t_setup.py::test_x - ValueError: setup
+1 error in 0.02s

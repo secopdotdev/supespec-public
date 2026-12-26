@@ -1,0 +1,19 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+__________________________________ test_stub ___________________________________
+
+    def test_stub():
+>       assert stub() == 1
+               ^^^^^^
+
+t_stub.py:3: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def stub():
+>       raise NotImplementedError
+E       NotImplementedError
+
+src/a.py:7: NotImplementedError
+=========================== short test summary info ============================
+FAILED t_stub.py::test_stub - NotImplementedError
+1 failed in 0.02s

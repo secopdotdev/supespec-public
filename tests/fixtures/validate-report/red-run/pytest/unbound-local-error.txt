@@ -1,0 +1,24 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_________________________________ test_unbound _________________________________
+
+    def test_unbound():
+        def f():
+            x = y
+            y = 1
+            return x
+>       assert f() == 1
+               ^^^
+
+t_unbound.py:6: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def f():
+>       x = y
+            ^
+E       UnboundLocalError: cannot access local variable 'y' where it is not associated with a value
+
+t_unbound.py:3: UnboundLocalError
+=========================== short test summary info ============================
+FAILED t_unbound.py::test_unbound - UnboundLocalError: cannot access local va...
+1 failed in 0.02s

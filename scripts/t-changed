@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""scripts/t-changed: run (or --dry-run print) only the tests selected by the changed files.
+
+Changed = `git diff --name-only <base>...HEAD` plus uncommitted/untracked files.
+Base is origin/main (override: --base REF or T_CHANGED_BASE). Fail toward more tests:
+an unresolvable base, a deleted file, or any changed file that is not a test and not in a
+directory no test scans selects `tests/`.
+"""
+import os
+import re
+import subprocess
+import sys
+
+# Scope is sound by construction, not by guessing which tests use which file:
+#   * a changed tests/**/test_*.py selects itself, the test files that import it (transitively) and,
+#     under tests/orchkit/, test_statefile.py (it scans every orchkit test); a non-test importer
+#     (conftest, helper) selects the FULL suite;
+#   * a changed file in a directory NO test scans, and no test can reach by name, selects nothing;
+#   * everything else (any .py source, plugins/supespec/, scripts/, setup.py, root files,
+#     progress.md, CLAUDE.md, ..., anything unrecognised) selects the FULL suite.
+# Directories proven unscanned (grep -rn 'rglob\|glob(\|os.walk\|iterdir' tests/; tests only glob/walk
+# tests/, plugins/supespec/ and supespec/, and read docs/ files by exact name, never by scan):
+#   research/, docs/research/, docs/handoffs/.
+UNSCANNED_PREFIX = (
+    "research/",
+    "docs/research/",
+    "docs/handoffs/",
+)
+
+
+def is_unscanned(c):
+    return c.startswith(UNSCANNED_PREFIX) and not c.endswith(".py")
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", root, *args], capture_output=True, text=True)
+
+
+def is_test(p):
+    return p.startswith("tests/") and os.path.basename(p).startswith("test_") and p.endswith(".py")
+
+
+def importers(root, path):
+    """The files under tests/ that import the test module at `path`, directly or through each other."""
+    sources = {}
+    for folder, _dirs, names in os.walk(os.path.join(root, "tests")):
+        for name in names:
+            if name.endswith(".py"):
+                full = os.path.join(folder, name)
+                with open(full, encoding="utf-8", errors="replace") as fh:
+                    sources[os.path.relpath(full, root)] = fh.read()
+    found, queue = [], [path]
+    while queue:
+        stem = re.escape(os.path.splitext(os.path.basename(queue.pop()))[0])
+        imports = re.compile(
+            rf"^\s*(?:from\s+(?:[\w.]*\.)?{stem}\s+import\b|import\s+(?:[\w.]*\.)?{stem}\b"
+            rf"|from\s+[\w.]+\s+import\s+[^#\n]*\b{stem}\b)|import_module\(\s*[\"'](?:[\w.]*\.)?{stem}[\"']",
+            re.MULTILINE)
+        for rel, text in sorted(sources.items()):
+            if rel != path and rel not in found and imports.search(text):
+                found.append(rel)
+                queue.append(rel)
+    return found
+
+
+def main(argv):
+    dry = "--dry-run" in argv
+    base = os.environ.get("T_CHANGED_BASE", "origin/main")
+    if "--base" in argv:
+        i = argv.index("--base")
+        if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+            print("t-changed: usage: t-changed [--dry-run] [--base REF]  (--base needs a value)",
+                  file=sys.stderr)
+            return 64
+        base = argv[i + 1]
+    top = git(os.getcwd(), "rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        print("t-changed: not in a git repo", file=sys.stderr)
+        return 2
+    root = top.stdout.strip()
+
+    changed = set()
+    d = git(root, "diff", "--no-renames", "--name-only", f"{base}...HEAD")
+    base_failed = d.returncode != 0
+    if not base_failed:
+        changed.update(d.stdout.split("\n"))
+    for args in (("diff", "--no-renames", "--name-only", "HEAD"), ("ls-files", "--others", "--exclude-standard")):
+        r = git(root, *args)
+        if r.returncode == 0:
+            changed.update(r.stdout.split("\n"))
+    changed = sorted(c for c in changed if c)
+
+    full_reason = None
+    selected = {}
+    unscanned = []
+    if base_failed:
+        full_reason = f"cannot diff against base '{base}'"
+    else:
+        gone = [c for c in changed if not is_test(c) and not os.path.exists(os.path.join(root, c))]
+        if gone:
+            full_reason = f"{gone[0]} was deleted or renamed"
+        for c in [] if full_reason else changed:
+            if is_test(c):
+                users = importers(root, c)
+                helper = next((u for u in users if not is_test(u)), None)
+                if helper:
+                    full_reason = f"{helper} imports the changed test {c}"
+                    break
+                for user in users:
+                    selected.setdefault(user, f"imports changed test {c}")
+                if os.path.exists(os.path.join(root, c)):
+                    selected.setdefault(c, f"changed test {c}")
+                    scan = "tests/orchkit/test_statefile.py"
+                    if c.startswith("tests/orchkit/") and os.path.exists(os.path.join(root, scan)):
+                        selected.setdefault(scan, f"scans changed test {c}")
+                continue
+            if is_unscanned(c):
+                unscanned.append(c)
+                continue
+            full_reason = f"{c} is not a test and not in a directory no test scans: full-suite trigger"
+            break
+
+    if full_reason:
+        print(f"t-changed: FELL BACK TO FULL SUITE: {full_reason}")
+        targets = ["tests/"]
+    elif not selected:
+        if unscanned:
+            why = f"only files in directories no test scans or names ({unscanned[0]}" + (", ..." if len(unscanned) > 1 else "") + ")"
+        else:
+            why = "empty diff"
+        print(f"t-changed: no tests selected: {why}")
+        return 0
+    else:
+        targets = sorted(selected)
+        print(f"t-changed: selected {len(targets)} test file(s)")
+        for t in targets:
+            print(f"  {t}  <- {selected[t]}")
+    if dry:
+        print("t-changed: dry run, nothing executed")
+        return 0
+    return subprocess.call([os.path.join(root, "scripts", "t"), *targets], cwd=root)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

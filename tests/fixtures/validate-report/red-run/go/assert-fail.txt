@@ -1,0 +1,5 @@
+--- FAIL: TestAdd (0.00s)
+    toy_test.go:7: Add(1, 2) = 0, want 3
+FAIL
+FAIL	example.com/toy	0.003s
+FAIL

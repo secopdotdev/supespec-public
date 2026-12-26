@@ -1,0 +1,14 @@
+# Agent-local state that may hold credentials/auth tokens; not shared.
+.claude/settings.local.json
+.claude/.credentials.json
+
+# Scratch/temp
+*.tmp
+.DS_Store
+.scratch/
+
+__pycache__/
+*.pyc
+
+# Full logs from scripts/t (local only).
+.test-logs/

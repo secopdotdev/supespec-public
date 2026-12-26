@@ -1,0 +1,5 @@
+1..1
+not ok 1 adds
+# (in test file test/sum.bats, line 5)
+#   `sum 1 2' failed with status 127
+# test/sum.bats: line 5: sum: command not found

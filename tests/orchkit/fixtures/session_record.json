@@ -1,0 +1,11 @@
+{
+  "pid": 4101,
+  "sessionId": "11111111-aaaa-4bbb-8ccc-000000000001",
+  "cwd": "/work/proj-a/src",
+  "procStart": "1234567",
+  "kind": "interactive",
+  "name": "alpha",
+  "status": "busy",
+  "statusUpdatedAt": 1794670999000,
+  "messagingSocketPath": "/tmp/claude-1000/messaging-4101.sock"
+}

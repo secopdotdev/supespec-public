@@ -1,0 +1,15 @@
+# The watcher's one limits file. Every number is a suggestion: copy a line to ~/.config/supespec/limits.toml to change it.
+# No dollar total here or anywhere pauses a build or asks the operator.
+max_sessions = 8              # runs at once, over every starter
+min_free_gb = 8               # free memory needed to start another run
+same_failure_limit = 4        # the Nth identical failing command with no edit in between is refused
+note_usd = 15                 # spend with no commit or closed item before one "change approach" note
+park_usd = 15                 # further spend with no progress before that job alone is parked
+resumes = 1                   # resumes after a crash
+fresh_starts = 1              # fresh starts after that, then the job is held
+resume_reload_usd = 0.50      # a cold session costing this much or more to reload starts fresh from its handoff instead
+runs_without_progress = 2     # runs in a row with no progress before the job is held
+plan_percent_stop = 95        # weekly or 5-hour plan use at which nothing new starts until the reset
+timer_minutes = 5             # watcher tick; no model call
+own_session_tasks = 3         # a plan with this many open tasks or more gets a session of its own
+shared_session_tasks = 6      # open tasks of the smaller plans of one area that share a session, at most

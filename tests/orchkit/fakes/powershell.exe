@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stub powershell.exe: records its argv, prints FAKE_PS_OUT, exits FAKE_PS_RC (default 0).
+if [ -n "$FAKE_PS_ARGV" ]; then
+  for a in "$@"; do printf '%s\n' "$a"; done > "$FAKE_PS_ARGV"
+fi
+[ -n "$FAKE_PS_OUT" ] && printf '%s\r\n' "$FAKE_PS_OUT"
+exit "${FAKE_PS_RC:-0}"

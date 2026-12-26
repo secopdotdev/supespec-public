@@ -1,0 +1,13 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+___ test_the_handler_returns_the_resolved_value_for_a_known_key_after_retry ____
+
+    def test_the_handler_returns_the_resolved_value_for_a_known_key_after_retry():
+>       assert f() == 3
+E       assert 2 == 3
+E        +  where 2 = f()
+
+t_l.py:3: AssertionError
+=========================== short test summary info ============================
+FAILED t_l.py::test_the_handler_returns_the_resolved_value_for_a_known_key_after_retry
+1 failed in 0.02s

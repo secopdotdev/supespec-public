@@ -1,0 +1,7 @@
+1..2
+not ok 1 adds
+# (from function `setup' in test file test/sum.bats, line 3)
+#   `false' failed
+not ok 2 subtracts
+# (in test file test/sum.bats, line 9)
+#   `[ "$output" = "1" ]' failed

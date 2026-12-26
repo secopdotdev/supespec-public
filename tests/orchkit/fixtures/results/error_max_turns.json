@@ -1,0 +1,1 @@
+{"type": "result", "subtype": "error_max_turns", "is_error": true, "api_error_status": null, "terminal_reason": "max_turns", "stop_reason": "tool_use", "num_turns": 2, "result": null, "session_id": "66666666-6666-4666-8666-666666666666", "total_cost_usd": 0.0023, "permission_denials": []}

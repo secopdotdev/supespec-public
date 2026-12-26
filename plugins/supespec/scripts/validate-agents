@@ -1,0 +1,927 @@
+#!/usr/bin/env python3
+"""validate-agents: gate the agent files of the supespec plugin against the Agent Contract.
+
+Usage: python3 -I validate-agents [--agent NAME] [--plugin-root DIR] [--skip-plugin-validate]
+                                  [--strict] [--list-checks]
+
+  (no option)             check every file in <plugin>/agents/ and that all 9 contract agents exist
+  --agent NAME            check one agent alone; cross-file checks compare with the canonical blocks,
+                          so one agent can pass alone. An unknown agent (no file and no contract row) exits 2
+  --plugin-root DIR       the plugin directory (default: the one holding this script); contract, blocks,
+                          templates, rubric and default map are read from it
+  --skip-plugin-validate  do not run `claude plugin validate` (whole-directory mode only; for tests)
+  --strict                warnings also make the exit status 1
+  --list-checks           print `<check><TAB><tier>` for every named check and exit 0
+
+Exit: 0 = pass; 1 = a gate failed (each failure is printed to stderr as `FAIL <check>: <agent>: <detail>`,
+each warning as `WARN <check>: ...`); 2 = usage or environment error (a missing `claude` in whole-directory
+mode, a missing or broken contract, block, map, manifest or rubric, an unknown agent). Any crash exits 2.
+
+This is a gate, so it fails closed: an agent file whose frontmatter cannot be read fails every check that
+needs it, an empty agents directory fails, and a file outside the contract fails. The checks are the spec's
+Named Checks table for validate-agents and nothing else; the contract is `reference/agent-contract.json`, the
+frontmatter defaults are the default map's `agents` block (read as a file: drift is against the default map,
+never the merged one), the canonical blocks are `reference/blocks/`, and the best-practices rubric's
+`grep:` rows are `reference/agent-rubric.md`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_common():
+    # `python3 -I` leaves this directory off sys.path, so load the helper by path.
+    spec = importlib.util.spec_from_file_location("supespec_common", HERE / "supespec_common.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load supespec_common.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+common = _load_common()
+SupespecError = common.SupespecError
+
+# Named checks, in the order they run, with the tier the spec gives each.
+CHECKS = [
+    ("frontmatter-key-allowlist", "gate"),
+    ("plugin-banned-fields", "gate"),
+    ("name-matches-file", "gate"),
+    ("model-effort-valid", "gate"),
+    ("frontmatter-map-drift", "gate"),
+    ("description-pointer", "gate"),
+    ("no-home-paths", "gate"),
+    ("report-basename-guard", "gate"),
+    ("no-operator-identity", "gate"),
+    ("tool-allowlist-per-role", "gate"),
+    ("omit-claudemd-set", "gate"),
+    ("safety-core-identical", "gate"),
+    ("shared-block-identical", "gate"),
+    ("required-sections", "gate"),
+    ("no-emphatic-caps", "gate"),
+    ("plugin-root-paths-exist", "gate"),
+    ("report-template-named", "gate"),
+    ("no-bare-routing-ids", "gate"),
+    ("role-required-phrases", "gate"),
+    ("model-guidance-lines", "gate"),
+    ("word-budget", "warn at target, gate at 1.25x"),
+    ("rubric-grep-rows", "gate"),
+    ("plugin-validate", "gate"),
+]
+
+ALLOWED_KEYS = ("name", "description", "tools", "model", "effort", "omitClaudeMd", "maxTurns", "color",
+                "autoCompactWindow")
+BANNED_KEYS = ("permissionMode", "hooks", "mcpServers", "initialPrompt", "skills", "memory", "isolation")
+MODELS = ("haiku", "sonnet", "opus")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+HAIKU_EFFORTS = ("low", "medium")
+BUILTIN_AGENTS = ("general-purpose", "explore", "plan", "statusline-setup", "claude-code-guide", "bash")
+NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+AGENT_ARG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+ORCHESTRATOR = "orchestrator-sonnet"
+SHARED_BLOCK_AGENTS = ("lookup-haiku", "researcher-sonnet")
+REQUIRED_SECTIONS = ("Role", "Scope", "Safety core", "Approach")
+EMPHATIC = re.compile(r"\b(?:NEVER|MUST|ALWAYS|IMPORTANT|CRITICAL)\b")
+HOME_MARKERS = ("~" + "/", "$" + "HOME", "$" + "{HOME}", "/" + "home/")
+PATH_STOP = r"\s`\"'()\[\]|,;"
+GUARDED = re.compile(
+    r"(?<![A-Za-z0-9_>.-])(?:report|summary|findings|analysis)[^" + PATH_STOP + r"/]*\.md(?![A-Za-z0-9_])", re.I
+)
+TEMPLATE_READ_PREFIXES = ("${CLAUDE_PLUGIN_ROOT}/templates/", "plugins/supespec/templates/")
+# A bare or relative mention of one of these names is a read of a shipped template (any prefix above is exempt for any name).
+TEMPLATE_READ_RELATIVE_PREFIXES = ("", "templates/")
+TEMPLATE_NAME_FORMS = ("report-<kind>.md", "report-*.md")
+BASENAME_EXEMPTION = (
+    "read paths under `${CLAUDE_PLUGIN_ROOT}/templates/` are exempt, and so is a bare or `templates/`-relative "
+    "name of a shipped template such as `report-<kind>.md`"
+)
+PLUGIN_ROOT_PATH = re.compile(r"\$\{CLAUDE_PLUGIN_ROOT\}/([^" + PATH_STOP + r"]*)")
+BARE_PLUGIN_ROOT = re.compile(r"\$CLAUDE_PLUGIN_ROOT(?!\w)")
+PLACEHOLDER = re.compile(r"<[^>/]*>|\*")
+EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+MR_ID = re.compile(r"\bMR-")
+TIER_ID = re.compile(r"(?<!Tier: )(?<!--task )\bT(?:\d+|<n>)")
+REAL_CHECK = re.compile(r"real check")
+KEEP_GOING = re.compile(r"keep[ -]going|keep working|continue until|do not stop until")
+THINK_CAREFULLY = re.compile(r"think carefully")
+STATUS_LINE = re.compile(r"status line")
+NUMBERED = re.compile(r"^\s*\d+[.)]\s+\S")
+BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
+FENCE = re.compile(r"^\s*(?:```|~~~)")
+RUBRIC_KIND = re.compile(r"^(?:auto:[a-z0-9-]+(?:,[a-z0-9-]+)*|grep:`(?P<cmd>[^`]+)` (?P<pass>empty|nonempty)|judgment)$")
+RUBRIC_AGENT_FILE = re.compile(r"\{agents\}/([A-Za-z0-9_-]+)\.md")
+GREP_TIMEOUT_SECONDS = 30
+GIT_LOG_TIMEOUT_SECONDS = 20
+# Commit author names that name a tool, not a person; they would match ordinary prose.
+GENERIC_AUTHOR_NAMES = ("claude", "github", "anthropic", "dependabot", "unknown", "author", "runner", "github-actions")
+PLUGIN_VALIDATE_TIMEOUT_SECONDS = 120
+WORD_GATE_FACTOR = 1.25
+
+
+class Findings:
+    """Failures and warnings, each printed as it is added."""
+
+    def __init__(self):
+        self.failures = 0
+        self.warnings = 0
+
+    def fail(self, check: str, who: str, detail: str):
+        self.failures += 1
+        print(f"FAIL {check}: {who}: {detail}" if who else f"FAIL {check}: {detail}", file=sys.stderr)
+
+    def warn(self, check: str, who: str, detail: str):
+        self.warnings += 1
+        print(f"WARN {check}: {who}: {detail}" if who else f"WARN {check}: {detail}", file=sys.stderr)
+
+
+# --- reference data (any problem here is an environment error: exit 2) ---------------------
+
+
+class Env:
+    def __init__(self, root: Path):
+        self.root = root
+        self.agents_dir = root / "agents"
+        self.templates_dir = root / "templates"
+        self.template_names = (
+            {p.name for p in self.templates_dir.glob("*.md")} if self.templates_dir.is_dir() else set()
+        )
+        self.contract = self._contract(root / "reference" / "agent-contract.json")
+        self.total_words = self._total_words(root / "reference" / "agent-contract.json")
+        self.map_agents = self._map_agents(root / "routing" / "default-map.json")
+        self.safety = self._block(root / "reference" / "blocks" / "safety-core.md")
+        self.ctx7 = self._block(root / "reference" / "blocks" / "ctx7-chain.md")
+        self.rubric = common.read_text(root / "reference" / "agent-rubric.md")
+        self.deny_names, self.deny_emails = self._identity(root / ".claude-plugin" / "plugin.json")
+
+    @staticmethod
+    def _json(path: Path):
+        try:
+            return json.loads(common.read_text(path))
+        except ValueError as exc:
+            raise SupespecError(f"{path} is not valid JSON: {exc}") from exc
+
+    def _total_words(self, path: Path) -> int:
+        """The whole-bundle body-word cap (`total_words`); a missing or non-positive value is an environment error."""
+        data = self._json(path)
+        total = data.get("total_words") if isinstance(data, dict) else None
+        if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
+            raise SupespecError(f"{path}: total_words must be a positive whole number of body words")
+        return total
+
+    def _contract(self, path: Path) -> dict:
+        data = self._json(path)
+        agents = data.get("agents") if isinstance(data, dict) else None
+        if not isinstance(agents, dict) or not agents:
+            raise SupespecError(f"{path} has no agents")
+        for name, row in agents.items():
+            ok = (
+                isinstance(row, dict)
+                and isinstance(row.get("tools"), list) and row["tools"]
+                and all(isinstance(t, str) for t in row["tools"])
+                and isinstance(row.get("omitClaudeMd"), bool)
+                and (row.get("maxTurns") is None or isinstance(row.get("maxTurns"), int))
+                and (row.get("autoCompactWindow") is None or isinstance(row.get("autoCompactWindow"), int))
+                and isinstance(row.get("template"), str)
+                and isinstance(row.get("words"), int) and row["words"] > 0
+                and isinstance(row.get("phrases"), list)
+                and all(isinstance(p, str) and p for p in row["phrases"])
+            )
+            if not ok:
+                raise SupespecError(f"{path}: contract row for {name!r} is malformed")
+        for name in agents:
+            self.phrases(agents, name)  # raises on an inheritance cycle or an unknown parent
+        return agents
+
+    @staticmethod
+    def phrases(agents: dict, name: str) -> list[str]:
+        out, seen, current = [], [], name
+        chain = []
+        while current is not None:
+            if current in seen:
+                raise SupespecError(f"contract inheritance cycle through {current!r}")
+            if current not in agents:
+                raise SupespecError(f"contract agent {name!r} inherits unknown agent {current!r}")
+            seen.append(current)
+            chain.append(current)
+            current = agents[current].get("inherits")
+        for link in reversed(chain):
+            out.extend(agents[link]["phrases"])
+        return out
+
+    def _map_agents(self, path: Path) -> dict:
+        data = self._json(path)
+        agents = data.get("agents") if isinstance(data, dict) else None
+        if not isinstance(agents, dict) or not agents:
+            raise SupespecError(f"{path} has no agents block")
+        return agents
+
+    @staticmethod
+    def _block(path: Path) -> str:
+        text = common.read_text(path).rstrip("\n")
+        if not text.strip():
+            raise SupespecError(f"{path} is empty")
+        return text
+
+    def _identity(self, manifest: Path) -> tuple[list[str], list[str]]:
+        """The run-time deny list (FR-004): plugin.json author and the repo's git identity."""
+        data = self._json(manifest)
+        names, emails = [], []
+        author = data.get("author") if isinstance(data, dict) else None
+        if isinstance(author, dict):
+            names.append(author.get("name"))
+            emails.append(author.get("email"))
+        elif isinstance(author, str):
+            names.append(author)
+        for key, bucket in (("user.name", names), ("user.email", emails)):
+            try:
+                proc = subprocess.run(
+                    ["git", "config", key], capture_output=True, text=True, cwd=str(self.root), timeout=10
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode == 0:
+                bucket.append(proc.stdout.strip())
+        logged_names, logged_emails = self._commit_authors()
+        keep = lambda values, floor: {v.strip() for v in values if isinstance(v, str) and len(v.strip()) >= floor}
+        # A name taken from the log is a person only when it is long enough and not a generic tool name.
+        logged = {
+            n for n in keep(logged_names, 5)
+            if n.lower() not in GENERIC_AUTHOR_NAMES and not n.lower().endswith("[bot]")
+        }
+        return sorted(keep(names, 3) | logged), sorted(keep(emails, 3) | keep(logged_emails, 3))
+
+    def _commit_authors(self) -> tuple[list[str], list[str]]:
+        """Distinct author names and emails of `git log` in the plugin's repo (else the working directory's)."""
+        for cwd in (str(self.root), None):
+            try:
+                proc = subprocess.run(
+                    ["git", "log", "--format=%an%n%ae"], capture_output=True, text=True, cwd=cwd,
+                    timeout=GIT_LOG_TIMEOUT_SECONDS,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode == 0:
+                lines = {ln.strip() for ln in proc.stdout.splitlines() if ln.strip()}
+                return [ln for ln in lines if "@" not in ln], [ln for ln in lines if "@" in ln]
+        return [], []
+
+
+# --- one agent file -----------------------------------------------------------------------------
+
+
+class Agent:
+    def __init__(self, name: str, path: Path):
+        self.name = name
+        self.path = path
+        self.read_error = None
+        self.parse_error = None
+        self.fm = None
+        self.reported = False
+        self.list_lines = False
+        try:
+            self.text = common.read_text(path)
+        except SupespecError as exc:
+            self.text, self.read_error = "", str(exc)
+        self.body = self.text
+        if self.read_error is None:
+            try:
+                self.fm, self.body = common.parse_frontmatter(self.text)
+            except SupespecError as exc:
+                self.parse_error = str(exc)
+                inside = self.text.split("\n---", 2)[1] if self.text.startswith("---") and "\n---" in self.text else ""
+                self.list_lines = bool(re.search(r"^\s*-\s", inside, re.M))
+        else:
+            self.parse_error = self.read_error
+
+    def unreadable(self) -> list[str]:
+        """Why the frontmatter cannot be checked: in full once per file (the first check to ask), briefly after."""
+        if self.reported:
+            return ["frontmatter unreadable (see frontmatter-key-allowlist); cannot check"]
+        self.reported = True
+        hint = ""
+        if self.list_lines:
+            hint = "; a YAML list (`- item` lines) is not accepted, write each list on one line as `key: A, B`"
+        return [f"frontmatter unreadable ({self.parse_error}){hint}; cannot check"]
+
+
+def norm(text: str) -> str:
+    """Lower-case, backticks removed, whitespace collapsed: how phrases are matched."""
+    return re.sub(r"\s+", " ", text.replace("`", "")).strip().lower()
+
+
+def outside_fences(body: str):
+    """Yield (line number from 1, line) for lines that are not inside a fenced code block (fence lines too are skipped)."""
+    inside = False
+    for number, line in enumerate(body.split("\n"), 1):
+        if FENCE.match(line):
+            inside = not inside
+            continue
+        if not inside:
+            yield number, line
+
+
+def headings(body: str) -> list[tuple[str, int]]:
+    out = []
+    for number, line in outside_fences(body):
+        match = re.match(r"^# (\S.*?)\s*$", line)
+        if match:
+            out.append((match.group(1), number))
+    return out
+
+
+def section(body: str, title: str) -> str | None:
+    """The text from the `# title` heading to the next `# ` heading outside code fences."""
+    lines = body.split("\n")
+    starts = [n for t, n in headings(body)]
+    for title_found, number in headings(body):
+        if title_found == title:
+            later = [n for n in starts if n > number]
+            end = later[0] - 1 if later else len(lines)
+            return "\n".join(lines[number:end])
+    return None
+
+
+def strip_code(text: str) -> str:
+    """Remove fenced blocks and inline code spans (the 'outside backticks' text)."""
+    kept = []
+    inside = False
+    for line in text.split("\n"):
+        if FENCE.match(line):
+            inside = not inside
+            continue
+        if not inside:
+            kept.append(re.sub(r"(`+).+?\1", " ", line))
+    return "\n".join(kept)
+
+
+def line_of(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+# --- the named checks; each returns a list of (level, detail) -------------------------------------
+
+FAIL, WARN = "FAIL", "WARN"
+
+
+def check_frontmatter_key_allowlist(agent: Agent, env: Env, ctx):
+    if agent.fm is None:
+        return [(FAIL, d) for d in agent.unreadable()]
+    out = [(FAIL, f"unknown key {key!r}; allowed: {' '.join(ALLOWED_KEYS)}") for key in agent.fm if key not in ALLOWED_KEYS]
+    out += [(FAIL, f"required key {key!r} is missing or empty") for key in ("name", "description") if not agent.fm.get(key)]
+    return out
+
+
+def check_plugin_banned_fields(agent: Agent, env: Env, ctx):
+    if agent.fm is None:
+        return [(FAIL, d) for d in agent.unreadable()]
+    banned = {k.lower() for k in BANNED_KEYS}
+    return [(FAIL, f"key {key!r} is banned (vendor-ignored in plugin agents, or project policy)") for key in agent.fm if key.lower() in banned]
+
+
+def check_name_matches_file(agent: Agent, env: Env, ctx):
+    if agent.fm is None:
+        return [(FAIL, d) for d in agent.unreadable()]
+    name = agent.fm.get("name", "")
+    out = []
+    if name != agent.name:
+        out.append((FAIL, f"name {name!r} does not equal the file stem {agent.name!r}"))
+    if ":" in name:
+        out.append((FAIL, f"name {name!r} contains ':'"))
+    elif name and not NAME_RE.match(name):
+        out.append((FAIL, f"name {name!r} is not lowercase letters, digits and hyphens"))
+    if name.lower() in BUILTIN_AGENTS:
+        out.append((FAIL, f"name {name!r} collides with a built-in agent"))
+    if name and ctx["names"].count(name) > 1:
+        out.append((FAIL, f"duplicate name {name!r} in the agents directory"))
+    return out
+
+
+def check_model_effort_valid(agent: Agent, env: Env, ctx):
+    if agent.fm is None:
+        return [(FAIL, d) for d in agent.unreadable()]
+    out = []
+    model, effort = agent.fm.get("model"), agent.fm.get("effort")
+    if model is None:
+        out.append((FAIL, "model is not set"))
+    elif "$" in model or model not in MODELS:
+        out.append((FAIL, f"model {model!r} is not one of {'/'.join(MODELS)} (no variables)"))
+    if effort is None:
+        out.append((FAIL, "effort is not set"))
+    elif "$" in effort or effort not in EFFORTS:
+        out.append((FAIL, f"effort {effort!r} is not one of {'/'.join(EFFORTS)} (no variables)"))
+    elif model == "haiku" and effort not in HAIKU_EFFORTS:
+        out.append((FAIL, f"Haiku effort {effort!r} must be low or medium"))
+    return out
+
+
+def check_frontmatter_map_drift(agent: Agent, env: Env, ctx):
+    if agent.fm is None:
+        return [(FAIL, d) for d in agent.unreadable()]
+    seat = env.map_agents.get(f"supespec:{agent.name}")
+    if not isinstance(seat, dict):
+        return [(FAIL, f"the default map's agents block has no supespec:{agent.name}")]
+    out = []
+    for key in ("model", "effort"):
+        if agent.fm.get(key) != seat.get(key):
+            out.append((FAIL, f"{key} {agent.fm.get(key)!r} differs from the default map's {seat.get(key)!r}"))
+    return out
+
+
+def check_description_pointer(agent: Agent, env: Env, ctx):
+    if agent.fm is None:
+        return [(FAIL, d) for d in agent.unreadable()]
+    description = agent.fm.get("description", "")
+    out = []
+    words = len(description.split())
+    if words == 0 or words > 12:
+        out.append((FAIL, f"description has {words} words; it must have 1 to 12"))
+    if "~/" in description:
+        out.append((FAIL, "description holds a home path"))
+    if not re.search(r"routing[ -]map|default[ -]map", description, re.I):
+        out.append((FAIL, "description does not name the routing map (say `routing map`, `default map` or `default-map.json`)"))
+    return out
+
+
+def check_no_home_paths(agent: Agent, env: Env, ctx):
+    out = []
+    # The Safety Core Block is Super-doctrine's text and names ~/.claude files as who may give instructions, not as paths to
+    # read. Only the owner's marked part is left out (newlines kept for the line numbers), not Supespec's lines after it.
+    head, end, _ = env.safety.partition("<!-- safety-core:end -->")
+    owned = head + end if end else ""
+    text = agent.text.replace(owned, "\n" * owned.count("\n"), 1)
+    for marker in HOME_MARKERS:
+        at = text.find(marker)
+        if at != -1:
+            out.append((FAIL, f"{marker!r} at line {line_of(text, at)}"))
+    return out
+
+
+def check_report_basename_guard(agent: Agent, env: Env, ctx):
+    out = []
+    for match in GUARDED.finditer(agent.text):
+        start = match.start()
+        left = start
+        while left > 0 and agent.text[left - 1] not in " \t\n`\"'()[]|,;":
+            left -= 1
+        prefix = agent.text[left:start]
+        basename = match.group(0)
+        if prefix in TEMPLATE_READ_PREFIXES:
+            continue
+        if prefix in TEMPLATE_READ_RELATIVE_PREFIXES and (basename in env.template_names or basename in TEMPLATE_NAME_FORMS):
+            continue
+        out.append((
+            FAIL,
+            f"line {line_of(agent.text, start)}: path {prefix + basename!r} has a basename the subagent Write guard refuses "
+            f"({BASENAME_EXEMPTION})",
+        ))
+    return out
+
+
+def check_no_operator_identity(agent: Agent, env: Env, ctx):
+    out = []
+    lowered = agent.text.lower()
+
+    def present(value: str) -> int:
+        # Whitespace inside a name matches any run of whitespace, so a name wrapped over a line break is found.
+        tokens = [re.escape(t) for t in value.lower().split()]
+        pattern = r"(?<![A-Za-z0-9])" + r"\s+".join(tokens) + r"(?![A-Za-z0-9])"
+        found = re.search(pattern, lowered)
+        return found.start() if found else -1
+
+    for value in env.deny_names:
+        at = present(value)
+        if at != -1:
+            out.append((FAIL, f"line {line_of(agent.text, at)}: a person's name from the deny list (plugin.json author, git identity or a commit author)"))
+    for value in env.deny_emails:
+        at = present(value)
+        if at != -1:
+            out.append((FAIL, f"line {line_of(agent.text, at)}: an email from the deny list (plugin.json author, git identity or a commit author)"))
+    for match in EMAIL.finditer(agent.text):
+        out.append((FAIL, f"line {line_of(agent.text, match.start())}: an email-shaped string"))
+    return out
+
+
+def check_tool_allowlist_per_role(agent: Agent, env: Env, ctx):
+    if agent.fm is None:
+        return [(FAIL, d) for d in agent.unreadable()]
+    row = env.contract.get(agent.name)
+    if row is None:
+        return [(FAIL, f"no contract row for agent {agent.name!r}")]
+    if "tools" not in agent.fm:
+        return [(FAIL, "tools is not set (an unset tools key inherits every tool)")]
+    tools = common.split_list(agent.fm["tools"])
+    out = []
+    if len(set(tools)) != len(tools):
+        out.append((FAIL, "tools lists a tool twice"))
+    extra, missing = sorted(set(tools) - set(row["tools"])), sorted(set(row["tools"]) - set(tools))
+    if extra or missing:
+        hint = ""
+        if any(ch in agent.fm["tools"] for ch in "[]\"'"):
+            hint = "; write tools as plain comma-separated names, without brackets or quotes"
+        out.append((FAIL, f"tools differ from the contract: extra {extra}, missing {missing}{hint}"))
+    if "Agent" in tools and agent.name != ORCHESTRATOR:
+        out.append((FAIL, f"Agent is allowed only on {ORCHESTRATOR}"))
+    return out
+
+
+def check_omit_claudemd_set(agent: Agent, env: Env, ctx):
+    if agent.fm is None:
+        return [(FAIL, d) for d in agent.unreadable()]
+    row = env.contract.get(agent.name)
+    if row is None:
+        return []
+    out = []
+    omit = agent.fm.get("omitClaudeMd")
+    if omit is not None and omit not in ("true", "false"):
+        out.append((FAIL, f"omitClaudeMd {omit!r} is not true or false"))
+    elif (omit == "true") != row["omitClaudeMd"]:
+        out.append((FAIL, f"omitClaudeMd is {omit or 'absent'}; the contract says {str(row['omitClaudeMd']).lower()}"))
+    turns, want = agent.fm.get("maxTurns"), row["maxTurns"]
+    if want is None and turns is not None:
+        out.append((FAIL, f"maxTurns {turns!r} is set; the contract leaves it absent"))
+    elif want is not None and turns != str(want):
+        out.append((FAIL, f"maxTurns is {turns or 'absent'}; the contract says {want}"))
+    window, want = agent.fm.get("autoCompactWindow"), row.get("autoCompactWindow")
+    if want is None and window is not None:
+        out.append((FAIL, f"autoCompactWindow {window!r} is set; the contract leaves it absent"))
+    elif want is not None and window != str(want):
+        out.append((FAIL, f"autoCompactWindow is {window or 'absent'}; the contract says {want}"))
+    return out
+
+
+def eol_note(agent: Agent) -> str:
+    """A hint for the likeliest cause of a byte-for-byte miss: the file's line endings are not LF."""
+    return "; the file has CRLF line endings, the blocks are LF text, so convert it to LF" if "\r" in agent.text else ""
+
+
+def check_safety_core_identical(agent: Agent, env: Env, ctx):
+    found = section(agent.body, "Safety core")
+    if found is None:
+        return [(FAIL, "no `# Safety core` section to hold the Safety Core Block")]
+    if env.safety not in found:
+        return [(FAIL, "the `# Safety core` section does not contain reference/blocks/safety-core.md byte for byte" + eol_note(agent))]
+    return []
+
+
+CTX7_POINTER = "${CLAUDE_PLUGIN_ROOT}/reference/blocks/ctx7-chain.md"
+
+
+def ctx7_head(block: str) -> str:
+    """The happy-path first sentence of the ctx7 block: the one part a body keeps; the failure chain is read on demand."""
+    return block.split(". ", 1)[0] + "."
+
+
+def check_shared_block_identical(agent: Agent, env: Env, ctx):
+    if agent.name not in SHARED_BLOCK_AGENTS:
+        return []
+    out = []
+    if ctx7_head(env.ctx7) not in agent.body:
+        out.append((FAIL, "the body does not carry the first sentence of reference/blocks/ctx7-chain.md byte for byte" + eol_note(agent)))
+    if CTX7_POINTER not in agent.body:
+        out.append((FAIL, f"the body does not point to {CTX7_POINTER}"))
+    return out
+
+
+def check_required_sections(agent: Agent, env: Env, ctx):
+    found = {title for title, _ in headings(agent.body)}
+    out = [(FAIL, f"missing section `# {title}`") for title in REQUIRED_SECTIONS if title not in found]
+    if "Constraints" not in found and "Stop conditions" not in found:
+        out.append((FAIL, "missing section `# Constraints` or `# Stop conditions`"))
+    if "Report" not in found:
+        out.append((FAIL, "missing section `# Report`"))
+    return out
+
+
+def check_no_emphatic_caps(agent: Agent, env: Env, ctx):
+    return [(FAIL, f"emphatic capitals {m.group(0)!r} outside backticks") for m in EMPHATIC.finditer(strip_code(agent.text))]
+
+
+def check_plugin_root_paths_exist(agent: Agent, env: Env, ctx):
+    out = []
+    root = env.root.resolve()
+    for match in BARE_PLUGIN_ROOT.finditer(agent.body):
+        out.append((FAIL, f"line {line_of(agent.body, match.start())}: write ${{CLAUDE_PLUGIN_ROOT}}, the unbraced form is not substituted"))
+    for match in PLUGIN_ROOT_PATH.finditer(agent.body):
+        rel = match.group(1).rstrip(".:!?")
+        shown = "${CLAUDE_PLUGIN_ROOT}/" + rel
+        where = f"line {line_of(agent.body, match.start())}: {shown}"
+        parts = [p for p in rel.split("/") if p]
+        if ".." in parts:
+            out.append((FAIL, f"{where} climbs out of the plugin root"))
+            continue
+        if PLACEHOLDER.search(rel):
+            fixed = []
+            for part in parts:
+                if PLACEHOLDER.search(part):
+                    break
+                fixed.append(part)
+            parent = root.joinpath(*fixed)
+            if not parent.is_dir():
+                out.append((FAIL, f"{where}: its parent directory does not exist"))
+        elif not root.joinpath(*parts).exists():
+            out.append((FAIL, f"{where} does not exist"))
+    return out
+
+
+def check_report_template_named(agent: Agent, env: Env, ctx):
+    row = env.contract.get(agent.name)
+    if row is None:
+        return []
+    out = []
+    for key in ("template", "root_cause_template"):
+        name = row.get(key)
+        if not name:
+            continue
+        if name not in agent.body:
+            out.append((FAIL, f"the body does not name its template {name}"))
+        if not (env.templates_dir / name).is_file():
+            out.append((FAIL, f"template {name} does not exist under templates/"))
+    if "validate-report" not in agent.body:
+        out.append((FAIL, "the body does not name validate-report"))
+    return out
+
+
+def check_no_bare_routing_ids(agent: Agent, env: Env, ctx):
+    out = [(FAIL, f"line {line_of(agent.body, m.start())}: routing-row id {m.group(0)!r}") for m in MR_ID.finditer(agent.body)]
+    out += [(FAIL, f"line {line_of(agent.body, m.start())}: bare tier id {m.group(0)!r}; use only `Tier: T<n>`") for m in TIER_ID.finditer(agent.body)]
+    return out
+
+
+def check_role_required_phrases(agent: Agent, env: Env, ctx):
+    row = env.contract.get(agent.name)
+    if row is None:
+        return []
+    haystack = norm(agent.body)
+    out = [(FAIL, f"required phrase {p!r} is absent") for p in Env.phrases(env.contract, agent.name) if norm(p) not in haystack]
+    if row.get("numbered_steps"):
+        steps = sum(1 for _, line in outside_fences(agent.body) if NUMBERED.match(line))
+        if steps < 2:
+            out.append((FAIL, f"needs numbered steps (found {steps} numbered lines)"))
+    limit = row.get("approach_bullets_max")
+    if limit is not None:
+        found = section(agent.body, "Approach")
+        if found is not None:
+            count = sum(1 for _, line in outside_fences(found) if BULLET.match(line))
+            if count > limit:
+                out.append((FAIL, f"`# Approach` has {count} bullets; at most {limit}"))
+    return out
+
+
+def check_model_guidance_lines(agent: Agent, env: Env, ctx):
+    seat = env.map_agents.get(f"supespec:{agent.name}")
+    model = seat.get("model") if isinstance(seat, dict) else None
+    model = model or (agent.fm or {}).get("model")
+    text = norm(agent.body)
+    out = []
+    if model == "haiku":
+        if not REAL_CHECK.search(text):
+            out.append((FAIL, "Haiku body lacks the real-check line (`real check`)"))
+        if not KEEP_GOING.search(text):
+            out.append((FAIL, "Haiku body lacks the keep-going line (`keep going`, `keep working`, `continue until` or `do not stop until`)"))
+    elif model == "sonnet":
+        # The scope wording is per agent: each contract phrase is enforced by role-required-phrases, not here.
+        scope = section(agent.body, "Scope")
+        if scope is None or not scope.strip():
+            out.append((FAIL, "Sonnet body has no scope line: the `# Scope` section is missing or empty"))
+        if not KEEP_GOING.search(text):
+            out.append((FAIL, "Sonnet body lacks the keep-going line (`keep going`, `keep working`, `continue until` or `do not stop until`)"))
+    elif model == "opus":
+        if THINK_CAREFULLY.search(text):
+            out.append((FAIL, "Opus body says `think carefully`"))
+        if not STATUS_LINE.search(text):
+            out.append((FAIL, "Opus body does not require the status line (`status line`)"))
+    else:
+        out.append((FAIL, f"cannot tell the model family ({model!r}); the guidance lines are not checked"))
+    return out
+
+
+def check_word_budget(agent: Agent, env: Env, ctx):
+    row = env.contract.get(agent.name)
+    if row is None:
+        return []
+    words, target = len(agent.body.split()), row["words"]
+    if words > target * WORD_GATE_FACTOR:
+        return [(FAIL, f"{words} body words exceed 1.25x the target {target}")]
+    if words > target:
+        return [(WARN, f"{words} body words exceed the target {target}")]
+    return []
+
+
+def check_total_word_budget(targets: list, env: Env, out: Findings) -> None:
+    """Whole-directory mode: the bodies together stay within the contract's `total_words` (warn)."""
+    total = sum(len(agent.body.split()) for agent in targets)
+    if total > env.total_words:
+        out.warn("word-budget", "all agents", f"{total} body words in total exceed the contract's total_words {env.total_words}")
+
+
+AGENT_CHECKS = {
+    "frontmatter-key-allowlist": check_frontmatter_key_allowlist,
+    "plugin-banned-fields": check_plugin_banned_fields,
+    "name-matches-file": check_name_matches_file,
+    "model-effort-valid": check_model_effort_valid,
+    "frontmatter-map-drift": check_frontmatter_map_drift,
+    "description-pointer": check_description_pointer,
+    "no-home-paths": check_no_home_paths,
+    "report-basename-guard": check_report_basename_guard,
+    "no-operator-identity": check_no_operator_identity,
+    "tool-allowlist-per-role": check_tool_allowlist_per_role,
+    "omit-claudemd-set": check_omit_claudemd_set,
+    "safety-core-identical": check_safety_core_identical,
+    "shared-block-identical": check_shared_block_identical,
+    "required-sections": check_required_sections,
+    "no-emphatic-caps": check_no_emphatic_caps,
+    "plugin-root-paths-exist": check_plugin_root_paths_exist,
+    "report-template-named": check_report_template_named,
+    "no-bare-routing-ids": check_no_bare_routing_ids,
+    "role-required-phrases": check_role_required_phrases,
+    "model-guidance-lines": check_model_guidance_lines,
+    "word-budget": check_word_budget,
+}
+
+
+# --- directory-level checks -------------------------------------------------------------------------
+
+
+def split_row(line: str) -> list[str]:
+    cells = re.split(r"(?<!\\)\|", line.strip())
+    return [c.strip().replace("\\|", "|") for c in cells[1:-1]]
+
+
+def rubric_rows(text: str) -> list[list[str]]:
+    """Rows of the rubric table: [#, Name, Citation, Concept, Applies to, Kind, Tier, Check]."""
+    rows, in_table = [], False
+    for line in text.splitlines():
+        if line.lstrip().startswith("|"):
+            cells = split_row(line)
+            if cells[:2] == ["#", "Name"] and len(cells) == 8:
+                in_table = True
+            elif in_table and len(cells) == 8 and not set("".join(cells)) <= set("-: "):
+                rows.append(cells)
+        elif in_table:
+            break
+    return rows
+
+
+def check_rubric_grep_rows(env: Env, agents_arg: str, only: str | None, out: Findings):
+    rows = rubric_rows(env.rubric)
+    if not rows:
+        out.fail("rubric-grep-rows", "", "reference/agent-rubric.md has no rubric table rows")
+        return
+    grep_rows = 0
+    for cells in rows:
+        number, name, kind = cells[0], cells[1], cells[5]
+        match = RUBRIC_KIND.match(kind)
+        if not match:
+            out.fail("rubric-grep-rows", "", f"row {number} ({name}): kind {kind!r} is not auto:, grep: or judgment")
+            continue
+        if not match.group("cmd"):
+            continue
+        grep_rows += 1
+        command, want = match.group("cmd"), match.group("pass")
+        if only is not None:
+            others = [a for a in RUBRIC_AGENT_FILE.findall(command) if a != only]
+            if others:
+                print(f"note: rubric row {number} ({name}) skipped in --agent mode: it names {others[0]}.md")
+                continue
+        command = command.replace("{agents}", shlex.quote(agents_arg))
+        try:
+            proc = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=GREP_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            out.fail("rubric-grep-rows", "", f"row {number} ({name}): cannot run its command: {exc}")
+            continue
+        if proc.returncode not in (0, 1):
+            detail = proc.stderr.strip().splitlines()[:1] or [f"exit {proc.returncode}"]
+            out.fail("rubric-grep-rows", "", f"row {number} ({name}): its command failed: {detail[0]}")
+            continue
+        got = "nonempty" if proc.stdout.strip() else "empty"
+        if got != want:
+            shown = "; ".join(line[:160] for line in proc.stdout.strip().splitlines()[:3])
+            out.fail("rubric-grep-rows", "", f"row {number} ({name}): expected {want}, got {got}" + (f": {shown}" if shown else ""))
+    if grep_rows == 0:
+        out.fail("rubric-grep-rows", "", "the rubric has no grep rows to run")
+
+
+def check_plugin_validate(env: Env, out: Findings):
+    try:
+        proc = subprocess.run(
+            ["claude", "plugin", "validate", str(env.root.resolve())],
+            capture_output=True, text=True, timeout=PLUGIN_VALIDATE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        out.fail("plugin-validate", "", f"cannot run `claude plugin validate`: {exc}")
+        return
+    if proc.returncode != 0:
+        tail = " | ".join((proc.stdout + proc.stderr).strip().splitlines()[-3:])
+        out.fail("plugin-validate", "", f"`claude plugin validate` exited {proc.returncode}: {tail}")
+
+
+# --- driver -------------------------------------------------------------------------------------------
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(prog="validate-agents", add_help=True)
+    parser.add_argument("--agent", metavar="NAME")
+    parser.add_argument("--plugin-root", metavar="DIR")
+    parser.add_argument("--skip-plugin-validate", action="store_true")
+    parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--list-checks", action="store_true")
+    return parser.parse_args(argv)
+
+
+def stage_single_agent(env: Env, agent: Agent, base: Path) -> Path:
+    """A plugin-shaped directory holding only this agent, so `{agents}/..` still reaches the real plugin entries."""
+    agents = base / "agents"
+    agents.mkdir()
+    shutil.copyfile(agent.path, agents / agent.path.name)
+    for entry in env.root.iterdir():
+        if entry.name != "agents":
+            (base / entry.name).symlink_to(entry.resolve())
+    return agents
+
+
+def run_checks(args) -> int:
+    root = Path(args.plugin_root).resolve() if args.plugin_root else common.plugin_root()
+    if args.agent is not None and not AGENT_ARG_RE.match(args.agent):
+        raise SupespecError(f"unknown agent {args.agent!r}: not a valid agent name")
+    env = Env(root)
+    if not env.agents_dir.is_dir():
+        raise SupespecError(f"agents directory {env.agents_dir} does not exist")
+    whole = args.agent is None
+    if whole and not args.skip_plugin_validate and shutil.which("claude") is None:
+        raise SupespecError("`claude` is not on PATH; whole-directory mode runs `claude plugin validate` (use --skip-plugin-validate to omit it)")
+    files = sorted(p for p in env.agents_dir.glob("*.md") if p.is_file())
+    names = []
+    for path in files:
+        try:
+            fm, _ = common.parse_frontmatter(common.read_text(path))
+            names.append(fm.get("name", ""))
+        except SupespecError:
+            names.append("")
+    ctx = {"names": names}
+    out = Findings()
+    if whole:
+        targets = [Agent(p.stem, p) for p in files]
+        for name in env.contract:
+            if not (env.agents_dir / f"{name}.md").is_file():
+                out.fail("name-matches-file", name, f"no file agents/{name}.md for this contract agent")
+    else:
+        path = env.agents_dir / f"{args.agent}.md"
+        if not path.is_file():
+            if args.agent not in env.contract:
+                raise SupespecError(f"unknown agent {args.agent!r}: no agents/{args.agent}.md and no contract row")
+            out.fail("name-matches-file", args.agent, f"no file agents/{args.agent}.md for this contract agent")
+            targets = []
+        else:
+            targets = [Agent(args.agent, path)]
+    for agent in targets:
+        for check, _ in CHECKS:
+            func = AGENT_CHECKS.get(check)
+            if func is None:
+                continue
+            for level, detail in func(agent, env, ctx):
+                (out.fail if level == FAIL else out.warn)(check, agent.name, detail)
+    if whole:
+        check_total_word_budget(targets, env, out)
+        check_rubric_grep_rows(env, str(env.agents_dir), None, out)
+        if not args.skip_plugin_validate:
+            check_plugin_validate(env, out)
+    elif targets:
+        with tempfile.TemporaryDirectory(prefix="validate-agents-") as tmp:
+            staged = stage_single_agent(env, targets[0], Path(tmp))
+            check_rubric_grep_rows(env, str(staged), args.agent, out)
+    print(f"validate-agents: {len(targets)} agent(s) checked, {out.failures} failure(s), {out.warnings} warning(s)")
+    if out.failures or (args.strict and out.warnings):
+        return 1
+    return 0
+
+
+def main(argv) -> int:
+    args = parse_args(argv)
+    if args.list_checks:
+        for name, tier in CHECKS:
+            print(f"{name}\t{tier}")
+        return 0
+    try:
+        return run_checks(args)
+    except SupespecError as exc:
+        print(f"validate-agents: error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # a crash must never read as a pass or as a gate failure
+        print(f"validate-agents: internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

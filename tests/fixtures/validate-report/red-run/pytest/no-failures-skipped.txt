@@ -1,0 +1,4 @@
+s.                                                                       [100%]
+=========================== short test summary info ============================
+SKIPPED [1] t_skip.py:2: later
+1 passed, 1 skipped in 0.01s

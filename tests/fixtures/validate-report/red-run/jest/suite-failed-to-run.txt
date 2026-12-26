@@ -1,0 +1,19 @@
+ FAIL  ./sum.test.js
+  ● Test suite failed to run
+
+    Cannot find module './sum' from 'sum.test.js'
+
+    > 1 | const sum = require('./sum');
+        |                      ^
+      2 |
+      3 | test('adds 1 + 2 to equal 3', () => {
+      4 |   expect(sum(1, 2)).toBe(3);
+
+      at Resolver._throwModNotFoundError (node_modules/jest-resolve/build/resolver.js:427:11)
+      at Object.require (sum.test.js:1:22)
+
+Test Suites: 1 failed, 1 total
+Tests:       0 total
+Snapshots:   0 total
+Time:        0.431 s
+Ran all test suites.
